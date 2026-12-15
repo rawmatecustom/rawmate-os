@@ -1,7 +1,8 @@
 //! Provider-independent model interface (spec Part 7).
 //!
 //! Adapters: `openai-compatible` (OpenAI, Groq, OpenCode, Ollama, LM Studio,
-//! any `/chat/completions` endpoint), `anthropic`, `google`.
+//! any `/chat/completions` endpoint), `anthropic`, `google`, `mock` (offline
+//! canned responses for demos/CI — no API key required).
 //!
 //! Capability honesty: providers report what they support; the runtime must
 //! refuse a task whose required capabilities the selected model lacks rather
@@ -189,13 +190,14 @@ fn default_model_for(kind: &str) -> &'static str {
         "anthropic" => "claude-sonnet-4-5",
         "google" => "gemini-2.0-flash",
         "ollama" => "llama3.1",
+        "mock" => "mock-1",
         _ => "gpt-4o-mini",
     }
 }
 
 /// Build a provider from config. `kind` dispatch:
 /// openai-compatible | anthropic | google | ollama (alias for openai-compatible
-/// with local defaults).
+/// with local defaults) | mock (offline canned responses, no network/key).
 pub fn build_provider(cfg: ProviderConfig) -> ModelResult<Box<dyn ModelProvider>> {
     match cfg.kind.as_str() {
         "openai-compatible" | "ollama" => {
@@ -237,8 +239,9 @@ pub fn build_provider(cfg: ProviderConfig) -> ModelResult<Box<dyn ModelProvider>
             cfg.timeout,
             cfg.max_retries,
         ))),
+        "mock" => Ok(Box::new(mock::Mock::new(cfg.name, cfg.model))),
         other => Err(ModelError::Other(anyhow::anyhow!(
-            "unknown provider kind '{other}' (expected openai-compatible|anthropic|google|ollama)"
+            "unknown provider kind '{other}' (expected openai-compatible|anthropic|google|ollama|mock)"
         ))),
     }
 }
@@ -1017,9 +1020,130 @@ pub mod google {
     }
 }
 
+// ---------- Mock adapter (offline, deterministic) ----------
+
+/// Deterministic offline provider for demos, CI, and `rawmate run` without
+/// API keys. Behavior is intentionally trivial and documented:
+///
+/// - Always replies with `mock response: <last user message>` and no tool
+///   calls — UNLESS the last user message contains the literal string
+///   `[tool]`, in which case it returns exactly one `ToolCall` named `echo`
+///   with arguments `{}` (plus the same canned text as content).
+pub mod mock {
+    use super::*;
+
+    pub struct Mock {
+        name: String,
+        model: String,
+    }
+
+    impl Mock {
+        pub fn new(name: impl Into<String>, model: impl Into<String>) -> Self {
+            Self {
+                name: name.into(),
+                model: model.into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for Mock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                tool_calling: true,
+                streaming: false,
+                structured_output: false,
+                vision: false,
+            }
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> ModelResult<ChatResult> {
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ChatRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let content = format!("mock response: {last_user}");
+            // Emit the tool call once — if a tool result is already in the
+            // transcript, answer plainly so the loop terminates.
+            let tool_calls = if last_user.contains("[tool]")
+                && !messages.iter().any(|m| m.role == ChatRole::Tool)
+            {
+                vec![ToolCall {
+                    id: "mock-tool-1".into(),
+                    name: "echo".into(),
+                    arguments: r#"{"text":"mock tool call"}"#.into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(ChatResult {
+                content: content.clone(),
+                tool_calls,
+                usage: Usage {
+                    prompt_tokens: messages.iter().map(|m| m.content.len() as u64).sum(),
+                    completion_tokens: content.len() as u64,
+                },
+                model: self.model.clone(),
+                provider: self.name.clone(),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mock_plain_message_returns_text_no_tool_calls() {
+        let provider = mock::Mock::new("mock", "mock-1");
+        let result = provider
+            .chat(&[ChatMessage::user("hello there")], &[])
+            .await
+            .unwrap();
+        assert_eq!(result.content, "mock response: hello there");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.model, "mock-1");
+        assert_eq!(result.provider, "mock");
+        assert!(provider.capabilities().tool_calling);
+    }
+
+    #[tokio::test]
+    async fn mock_tool_marker_returns_echo_tool_call() {
+        let provider = mock::Mock::new("mock", "mock-1");
+        let result = provider
+            .chat(&[ChatMessage::user("please run [tool] now")], &[])
+            .await
+            .unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        let call = &result.tool_calls[0];
+        assert_eq!(call.name, "echo");
+        assert_eq!(call.arguments, r#"{"text":"mock tool call"}"#);
+        assert!(!call.id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mock_tool_call_fires_only_once() {
+        let provider = mock::Mock::new("mock", "mock-1");
+        let messages = vec![
+            ChatMessage::user("run [tool]"),
+            ChatMessage::tool_result("mock-tool-1", "{\"echo\":\"x\"}"),
+        ];
+        let result = provider.chat(&messages, &[]).await.unwrap();
+        assert!(result.tool_calls.is_empty());
+    }
 
     #[test]
     fn tool_spec_serializes() {
@@ -1030,6 +1154,23 @@ mod tests {
         };
         let v = serde_json::to_value(&t).unwrap();
         assert_eq!(v["name"], "echo");
+    }
+
+    #[test]
+    fn mock_factory_builds_without_key() {
+        let provider = build_provider(ProviderConfig {
+            name: "mock".into(),
+            kind: "mock".into(),
+            base_url: None,
+            api_key: None,
+            model: "mock-1".into(),
+            timeout: Duration::from_secs(60),
+            max_retries: 0,
+        })
+        .unwrap();
+        assert_eq!(provider.name(), "mock");
+        assert_eq!(provider.model(), "mock-1");
+        assert!(provider.capabilities().tool_calling);
     }
 
     #[test]

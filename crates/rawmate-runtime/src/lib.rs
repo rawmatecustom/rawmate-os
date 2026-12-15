@@ -86,8 +86,14 @@ impl MemoryEventSink {
 impl EventSink for MemoryEventSink {
     async fn emit(&self, event: EventEnvelope) -> Result<(), String> {
         event.validate().map_err(|e| e.to_string())?;
-        let payload = serde_json::to_string(&event.payload).map_err(|e| e.to_string())?;
-        let prov = serde_json::to_string(&event.provenance).map_err(|e| e.to_string())?;
+        // Redact secret-shaped strings before anything is persisted (spec:
+        // keys must never land in events, runs, or logs).
+        let payload = rawmate_config::redact_secrets(
+            &serde_json::to_string(&event.payload).map_err(|e| e.to_string())?,
+        );
+        let prov = rawmate_config::redact_secrets(
+            &serde_json::to_string(&event.provenance).map_err(|e| e.to_string())?,
+        );
         self.memory
             .insert_event(&event, &payload, &prov)
             .map_err(|e| e.to_string())?;
@@ -163,6 +169,16 @@ pub async fn run_prompt_agent(
     input: Value,
     ctx: &RunContext,
 ) -> Result<Value, rawmate_agent_sdk::AgentError> {
+    // Capability honesty (spec Part 7): never silently degrade tool-calling
+    // to plain text — refuse before creating a run record.
+    let specs = tool_specs(&ctx.tools);
+    if !specs.is_empty() && !ctx.model.capabilities().tool_calling {
+        return Err(rawmate_models::ModelError::UnsupportedCapability {
+            capability: "tool_calling",
+        }
+        .into());
+    }
+
     let run_id = ctx
         .memory
         .create_run(&manifest.id, Some(&manifest.version), "chat", &input)
@@ -181,7 +197,6 @@ pub async fn run_prompt_agent(
     messages.extend(ctx.history.iter().cloned());
     messages.push(ChatMessage::user(user_text));
 
-    let specs = tool_specs(&ctx.tools);
     let max_rounds = 6usize;
     let mut steps: Vec<Value> = Vec::new();
     let mut tokens_in = 0u64;

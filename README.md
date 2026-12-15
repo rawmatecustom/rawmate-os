@@ -50,11 +50,13 @@ crates/
   rawmate-agent-protocol # manifest + event envelope contracts
   rawmate-agent-sdk      # Agent/Tool traits for custom agents
   rawmate-runtime        # tool-loop execution, approvals, persistence
-  rawmate-memory          # local SQLite store
+  rawmate-memory         # local SQLite store
   rawmate-events         # event validation + network sync client
   rawmate-tools          # built-in tools
 agents/examples/         # first-party example agents
-docs/                    # specs (copied from the audit)
+docs/                    # specs and authoring guides
+rawmate.toml.example     # starter config (cp to rawmate.toml)
+.env.example             # provider keys + RAWMATE_TOKEN (never commit real values)
 ```
 
 ## Agent manifests
@@ -63,6 +65,15 @@ Agents are JSON manifests (`schema_version: "0.1.0"`) + optional system prompt.
 They declare: id, side (buyer|supplier|shared), model provider, allowed tools,
 required permissions/scopes, emitted event types, and actions needing human
 approval. See `agents/examples/hello-buyer/agent.json`.
+
+## Docs
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — build/test/lint bar, crate layout, how to add providers, tools, agents
+- [SECURITY.md](SECURITY.md) — secrets handling, allowlists, approval gates, event validation, vulnerability reporting
+- [docs/AUTHORING_AGENTS.md](docs/AUTHORING_AGENTS.md) — agent-authoring guide with the hello-buyer walkthrough
+- [docs/MANIFEST_SPEC.md](docs/MANIFEST_SPEC.md) — v0.1 manifest schema reference
+- [.env.example](.env.example) — provider API keys and `RAWMATE_TOKEN` (values live in env vars, never in config)
+- `docs/` — architecture specs (TARGET_ARCHITECTURE, EVENT_SPECIFICATION, DATA_MODEL, etc.)
 
 ## License
 

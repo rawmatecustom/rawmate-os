@@ -1,0 +1,22 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/supplier-discovery",
+  "name": "Supplier Discovery",
+  "description": "Supplier-side agent that helps a supplier describe their capabilities, products, and ideal customer profile, and emits capability/discovery events from facts the supplier actually provided.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "supplier",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["echo", "uuid", "emit_event", "request_approval"],
+  "permissions": [],
+  "events_emitted": ["capability.observed", "company.discovered"],
+  "approvals": ["send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The supplier's capability/profile description or reply" }
+  },
+  "outputs": {
+    "answer": { "type": "string" }
+  }
+}

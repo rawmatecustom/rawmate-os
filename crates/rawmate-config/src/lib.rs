@@ -61,7 +61,8 @@ fn default_max_tokens() -> u32 {
 
 /// One model provider. `kind` selects the adapter:
 /// `openai-compatible` | `anthropic` | `google` | `ollama` (openai-compatible
-/// preset with a local default base_url).
+/// preset with a local default base_url) | `mock` (offline canned responses,
+/// no key or network required).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default = "default_kind")]
