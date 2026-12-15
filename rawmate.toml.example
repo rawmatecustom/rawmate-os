@@ -1,0 +1,53 @@
+# RawMate local runtime config
+# Keys are NEVER stored here — providers name the env var holding the key.
+
+[model]
+default_provider = "openai-compatible"
+default_model = "gpt-4o-mini"
+
+[providers.openai-compatible]
+kind = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+key_env = "OPENAI_API_KEY"
+
+# Groq (OpenAI-compatible, fast/cheap)
+# [providers.groq]
+# kind = "openai-compatible"
+# base_url = "https://api.groq.com/openai/v1"
+# key_env = "GROQ_API_KEY"
+# default_model = "openai/gpt-oss-120b"
+
+# OpenCode Go
+# [providers.opencode]
+# kind = "openai-compatible"
+# base_url = "https://opencode.ai/zen/go/v1"
+# key_env = "OPENCODE_API_KEY"
+# default_model = "deepseek-v4.1-flash"
+
+# Anthropic
+# [providers.anthropic]
+# kind = "anthropic"
+# key_env = "ANTHROPIC_API_KEY"
+# default_model = "claude-sonnet-4-5"
+
+# Google Gemini
+# [providers.google]
+# kind = "google"
+# key_env = "GEMINI_API_KEY"
+# default_model = "gemini-2.0-flash"
+
+# Ollama / LM Studio / any local OpenAI-compatible server (no key needed)
+# [providers.ollama]
+# kind = "ollama"
+# base_url = "http://localhost:11434/v1"
+
+[runtime]
+max_tool_rounds = 6
+run_timeout_secs = 300
+db_path = "rawmate.db"
+
+[network]
+# Official RawMate network — uncomment + set RAWMATE_TOKEN to enable sync
+# and central tools (directory search, enrichment).
+# api_base_url = "https://www.rawmatecustom.com"
+# token_env = "RAWMATE_TOKEN"

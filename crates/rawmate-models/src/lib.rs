@@ -1,0 +1,1040 @@
+//! Provider-independent model interface (spec Part 7).
+//!
+//! Adapters: `openai-compatible` (OpenAI, Groq, OpenCode, Ollama, LM Studio,
+//! any `/chat/completions` endpoint), `anthropic`, `google`.
+//!
+//! Capability honesty: providers report what they support; the runtime must
+//! refuse a task whose required capabilities the selected model lacks rather
+//! than silently degrading (e.g. tool-calling → plain text).
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+// ---------- Messages ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON-encoded arguments (string, matching OpenAI wire format).
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::System,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+            name: None,
+        }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+            name: None,
+        }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+            name: None,
+        }
+    }
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: None,
+            name: None,
+        }
+    }
+}
+
+// ---------- Tools (as exposed to the model) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object for arguments.
+    pub parameters: serde_json::Value,
+}
+
+// ---------- Results ----------
+
+#[derive(Debug, Clone, Default)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatResult {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
+    pub model: String,
+    pub provider: String,
+}
+
+/// What a provider/model can do. Runtime checks `required` against this.
+#[derive(Debug, Clone, Default)]
+pub struct Capabilities {
+    pub tool_calling: bool,
+    pub streaming: bool,
+    pub structured_output: bool,
+    pub vision: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("provider {provider} request failed: {message}")]
+    Provider { provider: String, message: String },
+    #[error("provider {provider} rate limited")]
+    RateLimited { provider: String },
+    #[error("provider {provider} auth failed (check API key)")]
+    Auth { provider: String },
+    #[error("model does not support required capability: {capability}")]
+    UnsupportedCapability { capability: &'static str },
+    #[error("model call timed out")]
+    Timeout,
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+pub type ModelResult<T> = Result<T, ModelError>;
+
+// ---------- Trait ----------
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn model(&self) -> &str;
+    fn capabilities(&self) -> Capabilities;
+
+    /// One chat completion. `tools` is empty for a plain completion.
+    async fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> ModelResult<ChatResult>;
+}
+
+// ---------- Factory ----------
+
+pub struct ProviderConfig {
+    pub name: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub timeout: Duration,
+    pub max_retries: u32,
+}
+
+impl ProviderConfig {
+    pub fn from_rawmate(name: &str, cfg: &rawmate_config::Config) -> Option<Self> {
+        let p = cfg.providers.get(name)?;
+        let model = cfg
+            .model
+            .default_model
+            .clone()
+            .or_else(|| p.default_model.clone())
+            .unwrap_or_else(|| default_model_for(&p.kind).to_string());
+        Some(Self {
+            name: name.to_string(),
+            kind: p.kind.clone(),
+            base_url: p.base_url.clone(),
+            api_key: rawmate_config::resolve_api_key(p),
+            model,
+            timeout: Duration::from_secs(if p.timeout_secs > 0 {
+                p.timeout_secs
+            } else {
+                60
+            }),
+            max_retries: p.retries,
+        })
+    }
+}
+
+fn default_model_for(kind: &str) -> &'static str {
+    match kind {
+        "anthropic" => "claude-sonnet-4-5",
+        "google" => "gemini-2.0-flash",
+        "ollama" => "llama3.1",
+        _ => "gpt-4o-mini",
+    }
+}
+
+/// Build a provider from config. `kind` dispatch:
+/// openai-compatible | anthropic | google | ollama (alias for openai-compatible
+/// with local defaults).
+pub fn build_provider(cfg: ProviderConfig) -> ModelResult<Box<dyn ModelProvider>> {
+    match cfg.kind.as_str() {
+        "openai-compatible" | "ollama" => {
+            let base = cfg
+                .base_url
+                .clone()
+                .unwrap_or_else(|| match cfg.kind.as_str() {
+                    "ollama" => "http://localhost:11434/v1".into(),
+                    _ => "https://api.openai.com/v1".into(),
+                });
+            Ok(Box::new(openai_compatible::OpenAiCompatible::new(
+                cfg.name,
+                base,
+                cfg.api_key,
+                cfg.model,
+                cfg.timeout,
+                cfg.max_retries,
+            )))
+        }
+        "anthropic" => Ok(Box::new(anthropic::Anthropic::new(
+            cfg.name,
+            cfg.base_url
+                .unwrap_or_else(|| "https://api.anthropic.com".into()),
+            cfg.api_key.ok_or_else(|| ModelError::Auth {
+                provider: "anthropic".into(),
+            })?,
+            cfg.model,
+            cfg.timeout,
+            cfg.max_retries,
+        ))),
+        "google" => Ok(Box::new(google::Google::new(
+            cfg.name,
+            cfg.base_url
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into()),
+            cfg.api_key.ok_or_else(|| ModelError::Auth {
+                provider: "google".into(),
+            })?,
+            cfg.model,
+            cfg.timeout,
+            cfg.max_retries,
+        ))),
+        other => Err(ModelError::Other(anyhow::anyhow!(
+            "unknown provider kind '{other}' (expected openai-compatible|anthropic|google|ollama)"
+        ))),
+    }
+}
+
+// ---------- Shared HTTP retry helper ----------
+
+async fn with_retries<F, Fut, T>(
+    provider: &str,
+    max_retries: u32,
+    timeout: Duration,
+    f: F,
+) -> ModelResult<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ModelResult<T>>,
+{
+    let mut attempt = 0;
+    loop {
+        match tokio::time::timeout(timeout, f()).await {
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => {
+                let retryable = matches!(
+                    e,
+                    ModelError::RateLimited { .. } | ModelError::Provider { .. }
+                );
+                if !retryable || attempt >= max_retries {
+                    return Err(e);
+                }
+                let backoff = Duration::from_millis(500 * 2u64.pow(attempt));
+                tracing::warn!(provider, attempt, error = %e, "model call failed, retrying");
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
+            }
+            Err(_) => {
+                if attempt >= max_retries {
+                    return Err(ModelError::Timeout);
+                }
+                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+// ---------- OpenAI-compatible adapter ----------
+
+pub mod openai_compatible {
+    use super::*;
+    use serde_json::json;
+
+    pub struct OpenAiCompatible {
+        name: String,
+        base_url: String,
+        api_key: Option<String>,
+        model: String,
+        timeout: Duration,
+        max_retries: u32,
+        client: reqwest::Client,
+    }
+
+    impl OpenAiCompatible {
+        pub fn new(
+            name: impl Into<String>,
+            base_url: impl Into<String>,
+            api_key: Option<String>,
+            model: impl Into<String>,
+            timeout: Duration,
+            max_retries: u32,
+        ) -> Self {
+            Self {
+                name: name.into(),
+                base_url: base_url.into().trim_end_matches('/').to_string(),
+                api_key,
+                model: model.into(),
+                timeout,
+                max_retries,
+                client: reqwest::Client::new(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct OaiResponse {
+        choices: Vec<OaiChoice>,
+        usage: Option<OaiUsage>,
+    }
+    #[derive(Deserialize)]
+    struct OaiChoice {
+        message: OaiMessage,
+    }
+    #[derive(Deserialize)]
+    struct OaiMessage {
+        content: Option<String>,
+        tool_calls: Option<Vec<OaiToolCall>>,
+    }
+    #[derive(Deserialize)]
+    struct OaiToolCall {
+        id: String,
+        function: OaiFunction,
+    }
+    #[derive(Deserialize)]
+    struct OaiFunction {
+        name: String,
+        arguments: String,
+    }
+    #[derive(Deserialize)]
+    struct OaiUsage {
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for OpenAiCompatible {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn capabilities(&self) -> Capabilities {
+            // OpenAI-compatible endpoints vary; assume tools+json, no streaming here.
+            Capabilities {
+                tool_calling: true,
+                streaming: false,
+                structured_output: true,
+                vision: false,
+            }
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolSpec],
+        ) -> ModelResult<ChatResult> {
+            let provider = self.name.clone();
+            let url = format!("{}/chat/completions", self.base_url);
+            let api_key = self.api_key.clone();
+            let model = self.model.clone();
+            let max_retries = self.max_retries;
+            let timeout = self.timeout;
+            let client = self.client.clone();
+
+            let msgs: Vec<serde_json::Value> = messages
+                .iter()
+                .map(|m| {
+                    let mut v = json!({ "role": role_str(&m.role), "content": m.content });
+                    if let Some(tc) = &m.tool_calls {
+                        if !tc.is_empty() {
+                            v["tool_calls"] = json!(tc
+                                .iter()
+                                .map(|t| json!({
+                                    "id": t.id, "type": "function",
+                                    "function": { "name": t.name, "arguments": t.arguments }
+                                }))
+                                .collect::<Vec<_>>());
+                        }
+                    }
+                    if let Some(id) = &m.tool_call_id {
+                        v["tool_call_id"] = json!(id);
+                    }
+                    v
+                })
+                .collect();
+
+            let tool_json: Vec<serde_json::Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+
+            let body = json!({
+                "model": model,
+                "messages": msgs,
+                "temperature": 0.3,
+                "max_tokens": 4096,
+                "tools": if tool_json.is_empty() { serde_json::Value::Null } else { json!(tool_json) },
+                "tool_choice": if tool_json.is_empty() { serde_json::Value::Null } else { json!("auto") },
+            });
+
+            with_retries(&provider, max_retries, timeout, || {
+                let client = client.clone();
+                let url = url.clone();
+                let api_key = api_key.clone();
+                let body = body.clone();
+                let provider = provider.clone();
+                let model = model.clone();
+                async move {
+                    let mut req = client.post(&url).json(&body);
+                    if let Some(k) = &api_key {
+                        req = req.bearer_auth(k);
+                    }
+                    let res = req.send().await.map_err(|e| {
+                        if e.is_timeout() {
+                            ModelError::Timeout
+                        } else {
+                            ModelError::Provider {
+                                provider: provider.clone(),
+                                message: e.to_string(),
+                            }
+                        }
+                    })?;
+                    let status = res.status();
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err(ModelError::Auth {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if status.as_u16() == 429 {
+                        return Err(ModelError::RateLimited {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if !status.is_success() {
+                        let text = res.text().await.unwrap_or_default();
+                        return Err(ModelError::Provider {
+                            provider: provider.clone(),
+                            message: format!("HTTP {status}: {}", &text[..text.len().min(300)]),
+                        });
+                    }
+                    let parsed: OaiResponse =
+                        res.json().await.map_err(|e| ModelError::Provider {
+                            provider: provider.clone(),
+                            message: format!("bad response json: {e}"),
+                        })?;
+                    let choice =
+                        parsed
+                            .choices
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| ModelError::Provider {
+                                provider: provider.clone(),
+                                message: "no choices".into(),
+                            })?;
+                    let tool_calls = choice
+                        .message
+                        .tool_calls
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| ToolCall {
+                            id: t.id,
+                            name: t.function.name,
+                            arguments: t.function.arguments,
+                        })
+                        .collect();
+                    Ok(ChatResult {
+                        content: choice.message.content.unwrap_or_default(),
+                        tool_calls,
+                        usage: Usage {
+                            prompt_tokens: parsed
+                                .usage
+                                .as_ref()
+                                .and_then(|u| u.prompt_tokens)
+                                .unwrap_or(0),
+                            completion_tokens: parsed
+                                .usage
+                                .as_ref()
+                                .and_then(|u| u.completion_tokens)
+                                .unwrap_or(0),
+                        },
+                        model,
+                        provider,
+                    })
+                }
+            })
+            .await
+        }
+    }
+
+    fn role_str(r: &ChatRole) -> &'static str {
+        match r {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        }
+    }
+}
+
+// ---------- Anthropic adapter ----------
+
+pub mod anthropic {
+    use super::*;
+    use serde_json::json;
+
+    pub struct Anthropic {
+        name: String,
+        base_url: String,
+        api_key: String,
+        model: String,
+        timeout: Duration,
+        max_retries: u32,
+        client: reqwest::Client,
+    }
+
+    impl Anthropic {
+        pub fn new(
+            name: impl Into<String>,
+            base_url: impl Into<String>,
+            api_key: impl Into<String>,
+            model: impl Into<String>,
+            timeout: Duration,
+            max_retries: u32,
+        ) -> Self {
+            Self {
+                name: name.into(),
+                base_url: base_url.into().trim_end_matches('/').to_string(),
+                api_key: api_key.into(),
+                model: model.into(),
+                timeout,
+                max_retries,
+                client: reqwest::Client::new(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct AnthResponse {
+        content: Vec<AnthContent>,
+        usage: Option<AnthUsage>,
+    }
+    #[derive(Deserialize)]
+    struct AnthContent {
+        #[serde(rename = "type")]
+        kind: String,
+        text: Option<String>,
+        id: Option<String>,
+        name: Option<String>,
+        input: Option<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct AnthUsage {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for Anthropic {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                tool_calling: true,
+                streaming: false,
+                structured_output: true,
+                vision: true,
+            }
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolSpec],
+        ) -> ModelResult<ChatResult> {
+            let provider = self.name.clone();
+            let url = format!("{}/v1/messages", self.base_url);
+            let api_key = self.api_key.clone();
+            let model = self.model.clone();
+            let max_retries = self.max_retries;
+            let timeout = self.timeout;
+            let client = self.client.clone();
+
+            // Anthropic: system prompt separate; tool results are user messages
+            // with tool_result content blocks.
+            let system = messages
+                .iter()
+                .find(|m| m.role == ChatRole::System)
+                .map(|m| m.content.clone());
+            let convo: Vec<&ChatMessage> = messages
+                .iter()
+                .filter(|m| m.role != ChatRole::System)
+                .collect();
+
+            let msgs: Vec<serde_json::Value> = convo.iter().map(|m| {
+                match m.role {
+                    ChatRole::Tool => json!({
+                        "role": "user",
+                        "content": [{ "type": "tool_result", "tool_use_id": m.tool_call_id, "content": m.content }]
+                    }),
+                    ChatRole::Assistant if m.tool_calls.as_ref().map(|t| !t.is_empty()).unwrap_or(false) => {
+                        let mut blocks: Vec<serde_json::Value> = Vec::new();
+                        if !m.content.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": m.content }));
+                        }
+                        for t in m.tool_calls.iter().flatten() {
+                            let input: serde_json::Value =
+                                serde_json::from_str(&t.arguments).unwrap_or(json!({}));
+                            blocks.push(json!({
+                                "type": "tool_use", "id": t.id, "name": t.name, "input": input
+                            }));
+                        }
+                        json!({ "role": "assistant", "content": blocks })
+                    }
+                    _ => json!({ "role": role_str(&m.role), "content": m.content }),
+                }
+            }).collect();
+
+            let tool_json: Vec<serde_json::Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+
+            let mut body = json!({
+                "model": model,
+                "max_tokens": 4096,
+                "messages": msgs,
+            });
+            if let Some(s) = system {
+                body["system"] = json!(s);
+            }
+            if !tool_json.is_empty() {
+                body["tools"] = json!(tool_json);
+            }
+
+            with_retries(&provider, max_retries, timeout, || {
+                let client = client.clone();
+                let url = url.clone();
+                let api_key = api_key.clone();
+                let body = body.clone();
+                let provider = provider.clone();
+                let model = model.clone();
+                async move {
+                    let res = client
+                        .post(&url)
+                        .header("x-api-key", &api_key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&body)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                ModelError::Timeout
+                            } else {
+                                ModelError::Provider {
+                                    provider: provider.clone(),
+                                    message: e.to_string(),
+                                }
+                            }
+                        })?;
+                    let status = res.status();
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err(ModelError::Auth {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if status.as_u16() == 429 {
+                        return Err(ModelError::RateLimited {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if !status.is_success() {
+                        let text = res.text().await.unwrap_or_default();
+                        return Err(ModelError::Provider {
+                            provider: provider.clone(),
+                            message: format!("HTTP {status}: {}", &text[..text.len().min(300)]),
+                        });
+                    }
+                    let parsed: AnthResponse =
+                        res.json().await.map_err(|e| ModelError::Provider {
+                            provider: provider.clone(),
+                            message: format!("bad response json: {e}"),
+                        })?;
+                    let mut content = String::new();
+                    let mut tool_calls = Vec::new();
+                    for block in parsed.content {
+                        match block.kind.as_str() {
+                            "text" => content.push_str(block.text.as_deref().unwrap_or("")),
+                            "tool_use" => tool_calls.push(ToolCall {
+                                id: block.id.unwrap_or_default(),
+                                name: block.name.unwrap_or_default(),
+                                arguments: block
+                                    .input
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "{}".into()),
+                            }),
+                            _ => {}
+                        }
+                    }
+                    Ok(ChatResult {
+                        content,
+                        tool_calls,
+                        usage: Usage {
+                            prompt_tokens: parsed
+                                .usage
+                                .as_ref()
+                                .and_then(|u| u.input_tokens)
+                                .unwrap_or(0),
+                            completion_tokens: parsed
+                                .usage
+                                .as_ref()
+                                .and_then(|u| u.output_tokens)
+                                .unwrap_or(0),
+                        },
+                        model,
+                        provider,
+                    })
+                }
+            })
+            .await
+        }
+    }
+
+    fn role_str(r: &ChatRole) -> &'static str {
+        match r {
+            ChatRole::System => "user", // unused — system extracted above
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "user",
+        }
+    }
+}
+
+// ---------- Google (Gemini) adapter ----------
+
+pub mod google {
+    use super::*;
+    use serde_json::json;
+
+    pub struct Google {
+        name: String,
+        base_url: String,
+        api_key: String,
+        model: String,
+        timeout: Duration,
+        max_retries: u32,
+        client: reqwest::Client,
+    }
+
+    impl Google {
+        pub fn new(
+            name: impl Into<String>,
+            base_url: impl Into<String>,
+            api_key: impl Into<String>,
+            model: impl Into<String>,
+            timeout: Duration,
+            max_retries: u32,
+        ) -> Self {
+            Self {
+                name: name.into(),
+                base_url: base_url.into().trim_end_matches('/').to_string(),
+                api_key: api_key.into(),
+                model: model.into(),
+                timeout,
+                max_retries,
+                client: reqwest::Client::new(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct GResponse {
+        candidates: Vec<GCandidate>,
+        #[serde(rename = "usageMetadata")]
+        usage_metadata: Option<GUsage>,
+    }
+    #[derive(Deserialize)]
+    struct GCandidate {
+        content: GContent,
+    }
+    #[derive(Deserialize)]
+    struct GContent {
+        parts: Vec<GPart>,
+    }
+    #[derive(Deserialize)]
+    struct GPart {
+        text: Option<String>,
+        #[serde(rename = "functionCall")]
+        function_call: Option<GFunctionCall>,
+    }
+    #[derive(Deserialize)]
+    struct GFunctionCall {
+        name: String,
+        args: Option<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct GUsage {
+        #[serde(rename = "promptTokenCount")]
+        prompt_token_count: Option<u64>,
+        #[serde(rename = "candidatesTokenCount")]
+        candidates_token_count: Option<u64>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for Google {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                tool_calling: true,
+                streaming: false,
+                structured_output: true,
+                vision: true,
+            }
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolSpec],
+        ) -> ModelResult<ChatResult> {
+            let provider = self.name.clone();
+            let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
+            let api_key = self.api_key.clone();
+            let model = self.model.clone();
+            let max_retries = self.max_retries;
+            let timeout = self.timeout;
+            let client = self.client.clone();
+
+            let contents: Vec<serde_json::Value> = messages
+                .iter()
+                .filter_map(|m| {
+                    match m.role {
+                        ChatRole::System => None, // systemInstruction below
+                        ChatRole::Tool => Some(json!({
+                            "role": "user",
+                            "parts": [{ "functionResponse": {
+                                "name": m.name.clone().unwrap_or_else(|| "tool".into()),
+                                "response": { "result": m.content }
+                            }}]
+                        })),
+                        ChatRole::Assistant => {
+                            let mut parts = Vec::new();
+                            if !m.content.is_empty() {
+                                parts.push(json!({ "text": m.content }));
+                            }
+                            for t in m.tool_calls.iter().flatten() {
+                                let args: serde_json::Value =
+                                    serde_json::from_str(&t.arguments).unwrap_or(json!({}));
+                                parts.push(
+                                    json!({ "functionCall": { "name": t.name, "args": args } }),
+                                );
+                            }
+                            Some(json!({ "role": "model", "parts": parts }))
+                        }
+                        ChatRole::User => Some(json!({
+                            "role": "user",
+                            "parts": [{ "text": m.content }]
+                        })),
+                    }
+                })
+                .collect();
+
+            let system = messages
+                .iter()
+                .find(|m| m.role == ChatRole::System)
+                .map(|m| json!({ "parts": [{ "text": m.content }] }));
+
+            let tools_json = if tools.is_empty() {
+                serde_json::Value::Null
+            } else {
+                json!([{ "functionDeclarations": tools.iter().map(|t| json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })).collect::<Vec<_>>() }])
+            };
+
+            let mut body = json!({
+                "contents": contents,
+                "generationConfig": { "temperature": 0.3, "maxOutputTokens": 4096 },
+            });
+            if let Some(s) = system {
+                body["systemInstruction"] = s;
+            }
+            if !tools.is_empty() {
+                body["tools"] = tools_json;
+            }
+
+            let full_url = format!("{url}?key={api_key}");
+
+            with_retries(&provider, max_retries, timeout, || {
+                let client = client.clone();
+                let url = full_url.clone();
+                let body = body.clone();
+                let provider = provider.clone();
+                let model = model.clone();
+                async move {
+                    let res = client.post(&url).json(&body).send().await.map_err(|e| {
+                        if e.is_timeout() {
+                            ModelError::Timeout
+                        } else {
+                            ModelError::Provider {
+                                provider: provider.clone(),
+                                message: e.to_string(),
+                            }
+                        }
+                    })?;
+                    let status = res.status();
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err(ModelError::Auth {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if status.as_u16() == 429 {
+                        return Err(ModelError::RateLimited {
+                            provider: provider.clone(),
+                        });
+                    }
+                    if !status.is_success() {
+                        let text = res.text().await.unwrap_or_default();
+                        return Err(ModelError::Provider {
+                            provider: provider.clone(),
+                            message: format!("HTTP {status}: {}", &text[..text.len().min(300)]),
+                        });
+                    }
+                    let parsed: GResponse = res.json().await.map_err(|e| ModelError::Provider {
+                        provider: provider.clone(),
+                        message: format!("bad response json: {e}"),
+                    })?;
+                    let candidate = parsed.candidates.into_iter().next().ok_or_else(|| {
+                        ModelError::Provider {
+                            provider: provider.clone(),
+                            message: "no candidates".into(),
+                        }
+                    })?;
+                    let mut content = String::new();
+                    let mut tool_calls = Vec::new();
+                    for part in candidate.content.parts {
+                        if let Some(t) = part.text {
+                            content.push_str(&t);
+                        }
+                        if let Some(fc) = part.function_call {
+                            tool_calls.push(ToolCall {
+                                id: format!("fc-{}", uuid::Uuid::new_v4()),
+                                name: fc.name,
+                                arguments: fc
+                                    .args
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "{}".into()),
+                            });
+                        }
+                    }
+                    Ok(ChatResult {
+                        content,
+                        tool_calls,
+                        usage: Usage {
+                            prompt_tokens: parsed
+                                .usage_metadata
+                                .as_ref()
+                                .and_then(|u| u.prompt_token_count)
+                                .unwrap_or(0),
+                            completion_tokens: parsed
+                                .usage_metadata
+                                .as_ref()
+                                .and_then(|u| u.candidates_token_count)
+                                .unwrap_or(0),
+                        },
+                        model,
+                        provider,
+                    })
+                }
+            })
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_spec_serializes() {
+        let t = ToolSpec {
+            name: "echo".into(),
+            description: "echo".into(),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        };
+        let v = serde_json::to_value(&t).unwrap();
+        assert_eq!(v["name"], "echo");
+    }
+
+    #[test]
+    fn capabilities_default_off() {
+        let c = Capabilities::default();
+        assert!(!c.tool_calling);
+    }
+}

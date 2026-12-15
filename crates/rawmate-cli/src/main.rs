@@ -1,0 +1,362 @@
+//! `rawmate` CLI — local agent runtime control.
+//!
+//! Commands: init, doctor, agents, run, runs, events, sync.
+//! Everything works offline; `sync`/`login` engage the official network when
+//! configured (Phase 2+).
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use rawmate_agent_sdk::{ApprovalGate, EventSink};
+use rawmate_config::Config;
+use rawmate_events::{sync_from_config, EventSync};
+use rawmate_memory::Memory;
+use rawmate_runtime::{
+    load_manifest_file, AgentRuntime, CliApprovalGate, DenyAllApprovals, MemoryEventSink,
+};
+use rawmate_tools::default_tools;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "rawmate",
+    version,
+    about = "RawMate local agent runtime — BYOK AI agents for commerce"
+)]
+struct Cli {
+    /// Config file path (default: ~/.rawmate/rawmate.toml or ./rawmate.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Agent manifest or directory for `run`
+    #[arg(long, global = true)]
+    agent: Option<PathBuf>,
+    /// Non-interactive: deny all approval requests
+    #[arg(long, global = true)]
+    yes: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a starter config + example agent in the current directory
+    Init,
+    /// Check config, providers, keys, and local storage
+    Doctor,
+    /// List discovered agent manifests
+    Agents {
+        #[arg(long, default_value = "agents")]
+        dir: PathBuf,
+    },
+    /// Run an agent: `rawmate run --agent agents/buyer-discovery/agent.json "find HVAC suppliers"`
+    Run {
+        /// Task/message for the agent
+        message: String,
+        /// Conversation history file (JSON array of {role, content})
+        #[arg(long)]
+        history: Option<PathBuf>,
+    },
+    /// List recent runs
+    Runs {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one run by id
+    RunShow { id: String },
+    /// Tail the local event queue
+    Events {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Only unsynced events
+        #[arg(long)]
+        pending: bool,
+    },
+    /// Push queued events to the official RawMate network (needs config)
+    Sync,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = load_config(cli.config.as_deref())?;
+
+    match cli.command {
+        Command::Init => cmd_init()?,
+        Command::Doctor => cmd_doctor(&cfg).await?,
+        Command::Agents { dir } => cmd_agents(&dir)?,
+        Command::Run { message, history } => {
+            cmd_run(&cfg, cli.agent.as_deref(), &message, history, cli.yes).await?
+        }
+        Command::Runs { limit } => cmd_runs(&cfg, limit)?,
+        Command::RunShow { id } => cmd_run_show(&cfg, &id)?,
+        Command::Events { limit, pending } => cmd_events(&cfg, limit, pending)?,
+        Command::Sync => cmd_sync(&cfg).await?,
+    }
+    Ok(())
+}
+
+fn load_config(path: Option<&std::path::Path>) -> Result<Config> {
+    if let Some(p) = path {
+        let text = std::fs::read_to_string(p)
+            .with_context(|| format!("cannot read config {}", p.display()))?;
+        return Ok(toml::from_str(&text)?);
+    }
+    rawmate_config::load()
+}
+
+fn open_memory(cfg: &Config) -> Result<Arc<Memory>> {
+    let path = rawmate_config::resolve_db_path(cfg);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Ok(Arc::new(Memory::open(&path)?))
+}
+
+fn cmd_init() -> Result<()> {
+    let config = r#"# RawMate local runtime config
+# Keys are NEVER stored here — providers name the env var holding the key.
+
+[model]
+default_provider = "openai-compatible"
+default_model = "gpt-4o-mini"
+
+[providers.openai-compatible]
+kind = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+key_env = "OPENAI_API_KEY"
+
+# [providers.groq]
+# kind = "openai-compatible"
+# base_url = "https://api.groq.com/openai/v1"
+# key_env = "GROQ_API_KEY"
+# default_model = "openai/gpt-oss-120b"
+
+# [providers.anthropic]
+# kind = "anthropic"
+# key_env = "ANTHROPIC_API_KEY"
+# default_model = "claude-sonnet-4-5"
+
+# [providers.google]
+# kind = "google"
+# key_env = "GEMINI_API_KEY"
+# default_model = "gemini-2.0-flash"
+
+# [providers.ollama]
+# kind = "ollama"
+# base_url = "http://localhost:11434/v1"
+# (no key needed for local models)
+
+[runtime]
+max_tool_rounds = 6
+run_timeout_secs = 300
+db_path = "rawmate.db"
+
+[network]
+# api_base_url = "https://www.rawmatecustom.com"
+# token_env = "RAWMATE_TOKEN"
+"#;
+    std::fs::write("rawmate.toml", config)?;
+    println!("Created rawmate.toml — add your provider key env vars, then run:");
+    println!("  rawmate doctor");
+    println!("  rawmate run --agent examples/hello-buyer/agent.json \"hello\"");
+    Ok(())
+}
+
+async fn cmd_doctor(cfg: &Config) -> Result<()> {
+    println!("RawMate doctor");
+    println!(
+        "  config: default_provider={} model={:?}",
+        cfg.model.default_provider, cfg.model.default_model
+    );
+    println!("  db: {}", rawmate_config::resolve_db_path(cfg).display());
+
+    let mut ok = true;
+    for (name, p) in &cfg.providers {
+        let key_status = match &p.key_env {
+            Some(env) => {
+                if std::env::var(env).map(|v| !v.is_empty()).unwrap_or(false) {
+                    "key present".to_string()
+                } else {
+                    ok = false;
+                    format!("MISSING env {env}")
+                }
+            }
+            None => "keyless".to_string(),
+        };
+        println!(
+            "  provider {name}: kind={} model={:?} {}",
+            p.kind, p.default_model, key_status
+        );
+    }
+    if cfg.providers.is_empty() {
+        println!(
+            "  no providers configured — run `rawmate init` or add [providers.*] to rawmate.toml"
+        );
+        ok = false;
+    }
+
+    let db_path = rawmate_config::resolve_db_path(cfg);
+    match Memory::open(&db_path) {
+        Ok(_) => println!("  storage: OK ({})", db_path.display()),
+        Err(e) => {
+            println!("  storage: FAIL {e}");
+            ok = false;
+        }
+    }
+    println!(
+        "  network: {}",
+        if cfg.network.api_base_url.is_some() {
+            "configured"
+        } else {
+            "offline (no api_base_url)"
+        }
+    );
+    if !ok {
+        anyhow::bail!("doctor found problems");
+    }
+    Ok(())
+}
+
+fn cmd_agents(dir: &Path) -> Result<()> {
+    let manifests = rawmate_runtime::load_manifest_dir(dir)?;
+    if manifests.is_empty() {
+        println!("No agent manifests found in {}", dir.display());
+        return Ok(());
+    }
+    for (m, path) in manifests {
+        println!("{}  {}  ({})", m.id, m.name, path.display());
+        println!(
+            "    side={} version={} tools={}",
+            m.side,
+            m.version,
+            m.tools.join(",")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_run(
+    cfg: &Config,
+    agent_path: Option<&Path>,
+    message: &str,
+    history_path: Option<PathBuf>,
+    yes_flag: bool,
+) -> Result<()> {
+    let path = agent_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::args().nth(2).map(PathBuf::from))
+        .context("no agent manifest — pass --agent <path/to/agent.json>")?;
+
+    let (manifest, prompt_opt) = load_manifest_file(&path)?;
+    let system_prompt = prompt_opt
+        .or(manifest.system_prompt.clone())
+        .unwrap_or_else(|| format!("You are {}. {}", manifest.name, manifest.description));
+
+    let memory = open_memory(cfg)?;
+    let events: Arc<dyn EventSink> = Arc::new(MemoryEventSink::new(memory.clone()));
+    let approvals: Arc<dyn ApprovalGate> = if yes_flag {
+        Arc::new(DenyAllApprovals)
+    } else {
+        Arc::new(CliApprovalGate)
+    };
+
+    let tools = default_tools(None);
+    let runtime = AgentRuntime::new(memory, cfg.clone(), tools, events, approvals);
+
+    let mut history = Vec::new();
+    if let Some(hp) = history_path {
+        let text = std::fs::read_to_string(&hp)?;
+        let raw: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+        for h in raw {
+            let role = h["role"].as_str().unwrap_or("user");
+            let content = h["content"].as_str().unwrap_or("").to_string();
+            history.push(match role {
+                "assistant" => rawmate_models::ChatMessage::assistant(content),
+                _ => rawmate_models::ChatMessage::user(content),
+            });
+        }
+    }
+
+    let input = json!({ "message": message });
+    let out = runtime
+        .run_prompt(manifest, system_prompt, input, history)
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_runs(cfg: &Config, limit: usize) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let runs = memory.list_runs(limit)?;
+    for r in runs {
+        let preview: String = r
+            .input
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect();
+        println!(
+            "{}  {:<10} {:<10} {}  {}",
+            r.id, r.status, r.agent_id, r.created_at, preview
+        );
+    }
+    Ok(())
+}
+
+fn cmd_run_show(cfg: &Config, id: &str) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let run = memory.get_run(id)?.context("run not found")?;
+    println!("{}", serde_json::to_string_pretty(&run_to_json(&run))?);
+    Ok(())
+}
+
+fn run_to_json(r: &rawmate_memory::RunRecord) -> serde_json::Value {
+    json!({
+        "id": r.id, "agent_id": r.agent_id, "status": r.status,
+        "input": r.input, "output": r.output, "error": r.error,
+        "steps": r.steps, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out,
+        "model": r.model, "provider": r.provider,
+        "created_at": r.created_at, "started_at": r.started_at, "finished_at": r.finished_at,
+    })
+}
+
+fn cmd_events(cfg: &Config, limit: usize, pending: bool) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let events = memory.unsynced_events(if pending { usize::MAX } else { limit })?;
+    let shown: Vec<_> = if pending {
+        events
+    } else {
+        events.into_iter().take(limit).collect()
+    };
+    for e in shown {
+        println!(
+            "{}  {:<28} {:<12} {} ({})",
+            e.created_at, e.event_type, e.entity_id, e.agent_id, e.visibility
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_sync(cfg: &Config) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let events: Arc<dyn EventSink> = Arc::new(MemoryEventSink::new(memory.clone()));
+    let approvals: Arc<dyn ApprovalGate> = Arc::new(DenyAllApprovals);
+    let runtime = AgentRuntime::new(memory, cfg.clone(), vec![], events, approvals);
+    let sync: Arc<dyn EventSync> = sync_from_config(cfg);
+    if !sync.is_online() {
+        println!("Offline mode — no api_base_url/token configured. Events stay local.");
+        return Ok(());
+    }
+    let n = runtime.sync_events(&sync).await?;
+    println!("Synced {n} events.");
+    Ok(())
+}

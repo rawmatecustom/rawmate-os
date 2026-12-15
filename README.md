@@ -1,0 +1,69 @@
+# RawMate OS
+
+Open-source, BYOK-powered AI agent runtime for commerce: buyer agents that find
+suppliers, supplier agents that find buyers, and a permissioned event network
+that connects them to the official RawMate data platform.
+
+**Your models, your keys, your machine.** RawMate OS runs agents locally — you
+bring your own model provider keys (OpenAI, Anthropic, Google, Groq, Ollama,
+LM Studio, or any OpenAI-compatible endpoint). RawMate never pays your
+inference and never sees your keys.
+
+## Status
+
+Early build (Phase 1): local runtime, BYOK model adapters, agent manifests,
+tools, local event queue. Directory/enrichment tools and official-network sync
+land in later phases — see `docs/` for the architecture audit.
+
+## Quickstart
+
+```sh
+# From source (Rust stable ≥ 1.80 required)
+cargo build --release -p rawmate-cli
+
+# Or Docker
+docker compose up --build
+
+# Configure
+cp rawmate.toml.example rawmate.toml   # or: rawmate init
+export OPENAI_API_KEY=sk-...           # any provider your config names
+
+# Check everything
+rawmate doctor
+
+# Run an agent
+rawmate run --agent agents/examples/hello-buyer/agent.json \
+  "Find me a sustainable packaging supplier in Vietnam"
+```
+
+Offline by default: runs, events, and history persist to local SQLite
+(`~/.rawmate/rawmate.db`). Point `network.api_base_url` + `RAWMATE_TOKEN` at
+the official RawMate API to sync events and unlock directory/enrichment tools.
+
+## Repository layout
+
+```
+crates/
+  rawmate-cli            # `rawmate` binary
+  rawmate-config         # layered config + secret handling
+  rawmate-models         # provider-agnostic model adapters (BYOK)
+  rawmate-agent-protocol # manifest + event envelope contracts
+  rawmate-agent-sdk      # Agent/Tool traits for custom agents
+  rawmate-runtime        # tool-loop execution, approvals, persistence
+  rawmate-memory          # local SQLite store
+  rawmate-events         # event validation + network sync client
+  rawmate-tools          # built-in tools
+agents/examples/         # first-party example agents
+docs/                    # specs (copied from the audit)
+```
+
+## Agent manifests
+
+Agents are JSON manifests (`schema_version: "0.1.0"`) + optional system prompt.
+They declare: id, side (buyer|supplier|shared), model provider, allowed tools,
+required permissions/scopes, emitted event types, and actions needing human
+approval. See `agents/examples/hello-buyer/agent.json`.
+
+## License
+
+Apache-2.0 — see LICENSE.

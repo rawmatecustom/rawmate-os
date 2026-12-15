@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.env
+.env.*
+!.env.example
+rawmate.db
+rawmate.db-*
+node_modules
+.DS_Store

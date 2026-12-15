@@ -1,0 +1,22 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/hello-buyer",
+  "name": "Hello Buyer",
+  "description": "Minimal example agent: answers questions and demonstrates the emit_event tool.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["echo", "uuid", "emit_event", "request_approval"],
+  "permissions": [],
+  "events_emitted": ["agent.run.completed", "company.discovered"],
+  "approvals": ["send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The user's request" }
+  },
+  "outputs": {
+    "answer": { "type": "string" }
+  }
+}

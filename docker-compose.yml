@@ -1,0 +1,26 @@
+# RawMate OS — local agent runtime
+# Build: docker compose up --build
+# Then: docker compose exec rawmate rawmate doctor
+#       docker compose exec rawmate rawmate run --agent /app/agents/examples/hello-buyer/agent.json "hello"
+services:
+  rawmate:
+    build: .
+    image: rawmate-os:dev
+    working_dir: /app
+    volumes:
+      - rawmate-data:/root/.rawmate
+      - ./agents:/app/agents:ro
+      - ./rawmate.toml:/app/rawmate.toml:ro
+    environment:
+      # Pass through provider keys from your shell/.env — never baked into image
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
+      RAWMATE_TOKEN: ${RAWMATE_TOKEN:-}
+    stdin_open: true
+    tty: true
+
+volumes:
+  rawmate-data:
