@@ -148,6 +148,11 @@ key_env = "OPENAI_API_KEY"
 # key_env = "GEMINI_API_KEY"
 # default_model = "gemini-2.0-flash"
 
+# [providers.mock]
+# kind = "mock"
+# Offline canned responses — set default_provider = "mock" to try the
+# runtime with zero API keys.
+
 # [providers.ollama]
 # kind = "ollama"
 # base_url = "http://localhost:11434/v1"

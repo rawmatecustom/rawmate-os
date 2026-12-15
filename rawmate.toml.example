@@ -36,6 +36,11 @@ key_env = "OPENAI_API_KEY"
 # key_env = "GEMINI_API_KEY"
 # default_model = "gemini-2.0-flash"
 
+# Offline mock — zero keys, deterministic canned responses. Great for
+# trying the runtime before plugging in a real provider.
+# [providers.mock]
+# kind = "mock"
+
 # Ollama / LM Studio / any local OpenAI-compatible server (no key needed)
 # [providers.ollama]
 # kind = "ollama"

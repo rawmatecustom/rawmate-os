@@ -367,20 +367,26 @@ impl AgentRuntime {
             .as_ref()
             .map(|m| m.provider.clone())
             .unwrap_or_else(|| self.config.model.default_provider.clone());
+        let model_override = manifest.model.as_ref().and_then(|m| m.model.clone());
+        let cache_key = match &model_override {
+            Some(m) => format!("{provider_name}:{m}"),
+            None => provider_name.clone(),
+        };
 
-        // Per-manifest model override is applied at request level by providers
-        // that support it; for Phase 1 the provider's configured model is used.
         let mut models = self.models.lock().await;
-        if let Some(m) = models.get(&provider_name) {
+        if let Some(m) = models.get(&cache_key) {
             return Ok(m.clone());
         }
-        let pcfg = rawmate_models::ProviderConfig::from_rawmate(&provider_name, &self.config)
+        let mut pcfg = rawmate_models::ProviderConfig::from_rawmate(&provider_name, &self.config)
             .ok_or_else(|| anyhow::anyhow!(
                 "provider '{provider_name}' not configured — add [providers.{provider_name}] to rawmate.toml"
             ))?;
+        if let Some(m) = model_override {
+            pcfg.model = m;
+        }
         let provider = rawmate_models::build_provider(pcfg)?;
         let arc: Arc<dyn ModelProvider> = Arc::from(provider);
-        models.insert(provider_name.clone(), arc.clone());
+        models.insert(cache_key, arc.clone());
         info!(provider = %provider_name, model = %arc.model(), "model provider ready");
         Ok(arc)
     }
