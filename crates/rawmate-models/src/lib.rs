@@ -931,16 +931,19 @@ pub mod google {
                 body["tools"] = tools_json;
             }
 
-            let full_url = format!("{url}?key={api_key}");
-
             with_retries(&provider, max_retries, timeout, || {
                 let client = client.clone();
-                let url = full_url.clone();
+                let url = url.clone();
                 let body = body.clone();
+                let api_key = api_key.clone();
                 let provider = provider.clone();
                 let model = model.clone();
                 async move {
-                    let res = client.post(&url).json(&body).send().await.map_err(|e| {
+                    let mut req = client.post(&url).json(&body);
+                    if !api_key.is_empty() {
+                        req = req.header("x-goog-api-key", &api_key);
+                    }
+                    let res = req.send().await.map_err(|e| {
                         if e.is_timeout() {
                             ModelError::Timeout
                         } else {
