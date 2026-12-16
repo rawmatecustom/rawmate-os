@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rawmate-cli",
     "crates/rawmate-config",
+    "crates/rawmate-directory",
     "crates/rawmate-models",
     "crates/rawmate-agent-protocol",
     "crates/rawmate-agent-sdk",
@@ -23,6 +24,7 @@ rawmate-config = { path = "crates/rawmate-config" }
 rawmate-models = { path = "crates/rawmate-models" }
 rawmate-agent-protocol = { path = "crates/rawmate-agent-protocol" }
 rawmate-agent-sdk = { path = "crates/rawmate-agent-sdk" }
+rawmate-directory = { path = "crates/rawmate-directory" }
 rawmate-memory = { path = "crates/rawmate-memory" }
 rawmate-events = { path = "crates/rawmate-events" }
 rawmate-tools = { path = "crates/rawmate-tools" }
@@ -31,6 +33,7 @@ rawmate-runtime = { path = "crates/rawmate-runtime" }
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

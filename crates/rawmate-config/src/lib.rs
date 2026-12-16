@@ -20,7 +20,20 @@ pub struct Config {
     #[serde(default)]
     pub runtime: RuntimeConfig,
     #[serde(default)]
+    pub directory: DirectoryConfig,
+    #[serde(default)]
     pub network: NetworkConfig,
+}
+
+/// Local directory data. Kept separate from the official network so offline
+/// runs can use a snapshot without any API credentials.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DirectoryConfig {
+    /// Path to a `.json` or `.json.gz` directory export used by
+    /// `directory_search` / `company_profile`. If unset, those tools fail with
+    /// a clear "not configured" error rather than returning empty results.
+    #[serde(default)]
+    pub snapshot_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -142,9 +155,15 @@ pub struct NetworkConfig {
     /// Env var holding the install/API token (rmt_...).
     #[serde(default)]
     pub token_env: Option<String>,
-    /// Directory snapshot URL for offline search (optional download).
+    /// Reserved for a future remote snapshot endpoint. The CLI does not download
+    /// from this yet; use `[directory] snapshot_path` for offline search.
     #[serde(default)]
     pub snapshot_url: Option<String>,
+    /// Extra hosts allowed for the built-in `http_get` tool (in addition to
+    /// the built-in defaults example.com + rawmatecustom.com). Entries are
+    /// hostnames; subdomains match via suffix.
+    #[serde(default)]
+    pub http_allow_hosts: Vec<String>,
 }
 
 /// Resolves the API key for a provider. Returns `None` for keyless providers.
@@ -211,6 +230,11 @@ fn apply_env_overlay(cfg: &mut Config) {
     if let Ok(v) = std::env::var("RAWMATE_RUNTIME_DB_PATH") {
         if !v.is_empty() {
             cfg.runtime.db_path = v;
+        }
+    }
+    if let Ok(v) = std::env::var("RAWMATE_DIRECTORY_SNAPSHOT") {
+        if !v.is_empty() {
+            cfg.directory.snapshot_path = Some(v);
         }
     }
 }

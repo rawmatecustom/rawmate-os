@@ -1,11 +1,13 @@
-//! Built-in tools for Phase 1. These work fully offline; network tools
-//! (directory search, enrichment) arrive in Phases 2–4 behind the same trait.
+//! Built-in tools. These work fully offline: `directory_search` and
+//! `company_profile` read a local snapshot, while the network tools (enrichment)
+//! arrive in later phases behind the same trait.
 
 use async_trait::async_trait;
 use rawmate_agent_protocol::{
     EventEnvelope, LicenseScope, Provenance, ProvenanceMethod, Visibility,
 };
 use rawmate_agent_sdk::{Tool, ToolContext, ToolError};
+use rawmate_directory::{Company, DirectoryIndex, SearchQuery};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -274,8 +276,175 @@ impl Tool for UuidTool {
     }
 }
 
-/// The default Phase-1 tool registry.
-pub fn default_tools(installation_id: Option<String>) -> Vec<Arc<dyn Tool>> {
+// ---------- directory_search / company_profile ----------
+
+fn optional_str(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+        Some(_) => Err(ToolError::InvalidArgs(format!("'{key}' must be a string"))),
+    }
+}
+
+fn arg_limit(args: &Value) -> Result<usize, ToolError> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(10),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v.clamp(1, 50) as usize)
+            .ok_or_else(|| ToolError::InvalidArgs("'limit' must be an integer".into())),
+        Some(_) => Err(ToolError::InvalidArgs("'limit' must be an integer".into())),
+    }
+}
+
+fn directory_not_configured() -> ToolError {
+    ToolError::Failed(
+        "directory snapshot not configured; set [directory] snapshot_path or RAWMATE_DIRECTORY_SNAPSHOT".into(),
+    )
+}
+
+/// Full stored record for a company, plus an optional search score.
+fn company_json(c: &Company, score: Option<u64>) -> Value {
+    let mut value = serde_json::to_value(c).expect("Company serializes");
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("score".into(), json!(score));
+    }
+    value
+}
+
+/// Search the local directory. Requires a loaded snapshot; it never returns
+/// empty results silently when no data is configured.
+pub struct DirectorySearchTool {
+    index: Option<Arc<DirectoryIndex>>,
+}
+
+impl DirectorySearchTool {
+    pub fn new(index: Option<Arc<DirectoryIndex>>) -> Self {
+        Self { index }
+    }
+}
+
+#[async_trait]
+impl Tool for DirectorySearchTool {
+    fn name(&self) -> &str {
+        "directory_search"
+    }
+
+    fn description(&self) -> &str {
+        "Search the local RawMate directory for companies/suppliers by keywords, country, state, or category. Returns up to `limit` matches with their public directory fields. Fails if no directory snapshot is configured."
+    }
+
+    fn parameters(&self) -> Value {
+        obj_schema(
+            json!({
+                "query": {
+                    "type": "string",
+                    "description": "Keywords matched against name, categories, products, and location",
+                    "minLength": 1
+                },
+                "country": {
+                    "type": "string",
+                    "description": "ISO country code, e.g. US or IN"
+                },
+                "state": {
+                    "type": "string",
+                    "description": "State/province code (e.g. CA) or name"
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Category fragment, e.g. packaging or hotel soap"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results (1-50, default 10)",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 10
+                }
+            }),
+            &["query"],
+        )
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<Value, ToolError> {
+        let index = self.index.as_ref().ok_or_else(directory_not_configured)?;
+        let query_text = arg_str(&args, "query")?;
+        let results = index.search_scored(&SearchQuery {
+            text: query_text.clone(),
+            country: optional_str(&args, "country")?,
+            state: optional_str(&args, "state")?,
+            category: optional_str(&args, "category")?,
+            limit: arg_limit(&args)?,
+        });
+
+        Ok(json!({
+            "query": query_text,
+            "count": results.len(),
+            "results": results
+                .iter()
+                .map(|(score, c)| company_json(c, Some(*score)))
+                .collect::<Vec<_>>()
+        }))
+    }
+}
+
+/// Look up one company by id, slug, or website domain.
+pub struct CompanyProfileTool {
+    index: Option<Arc<DirectoryIndex>>,
+}
+
+impl CompanyProfileTool {
+    pub fn new(index: Option<Arc<DirectoryIndex>>) -> Self {
+        Self { index }
+    }
+}
+
+#[async_trait]
+impl Tool for CompanyProfileTool {
+    fn name(&self) -> &str {
+        "company_profile"
+    }
+
+    fn description(&self) -> &str {
+        "Look up one company by id, slug, or website domain. Returns the full stored directory record, or {\"found\": false} when the key is not in the configured snapshot."
+    }
+
+    fn parameters(&self) -> Value {
+        obj_schema(
+            json!({
+                "key": {
+                    "type": "string",
+                    "description": "Company id, slug, or website domain (scheme/www/path ignored)"
+                }
+            }),
+            &["key"],
+        )
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<Value, ToolError> {
+        let index = self.index.as_ref().ok_or_else(directory_not_configured)?;
+        let key = arg_str(&args, "key")?;
+        match index.get(&key) {
+            Some(company) => Ok(json!({
+                "found": true,
+                "company": company_json(company, None),
+                "source": "local-directory-snapshot"
+            })),
+            None => Ok(json!({
+                "found": false,
+                "key": key,
+                "message": "No company with that id, slug, or domain in the configured snapshot."
+            })),
+        }
+    }
+}
+
+/// The default tool registry.
+pub fn default_tools(
+    installation_id: Option<String>,
+    directory: Option<Arc<DirectoryIndex>>,
+) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(EchoTool),
         Arc::new(UuidTool),
@@ -285,6 +454,8 @@ pub fn default_tools(installation_id: Option<String>) -> Vec<Arc<dyn Tool>> {
             "example.com".into(),
             "rawmatecustom.com".into(),
         ])),
+        Arc::new(DirectorySearchTool::new(directory.clone())),
+        Arc::new(CompanyProfileTool { index: directory }),
     ]
 }
 
@@ -292,6 +463,7 @@ pub fn default_tools(installation_id: Option<String>) -> Vec<Arc<dyn Tool>> {
 mod tests {
     use super::*;
     use rawmate_agent_sdk::{ApprovalGate, EventSink};
+    use rawmate_directory::{Company, DirectoryIndex, Snapshot};
     use std::sync::Mutex;
 
     struct CollectEvents(Mutex<Vec<EventEnvelope>>);
@@ -359,5 +531,75 @@ mod tests {
         let t = HttpGetTool::new(vec!["allowed.com".into()]);
         let err = t.execute(json!({"url":"https://evil.com/x"}), &ctx()).await;
         assert!(err.is_err());
+    }
+
+    fn test_index() -> DirectoryIndex {
+        DirectoryIndex::from_snapshot(Snapshot {
+            version: 1,
+            generated_at: Some("2026-12-16T00:00:00Z".into()),
+            companies: vec![
+                Company {
+                    id: "c1".into(),
+                    slug: "anil-soap".into(),
+                    company_name: "Anil Soap Industries".into(),
+                    country: Some("IN".into()),
+                    state_code: Some("MH".into()),
+                    categories: vec!["hotel soap toiletries".into()],
+                    products: vec!["Bath Soap".into()],
+                    website: Some("https://www.anilsoapindustries.co.in".into()),
+                    ..Default::default()
+                },
+                Company {
+                    id: "c2".into(),
+                    slug: "berenz-packaging".into(),
+                    company_name: "Berenz Packaging Corporation".into(),
+                    country: Some("US".into()),
+                    state_code: Some("WI".into()),
+                    categories: vec!["corrugated packaging boxes".into()],
+                    products: vec!["Boxes".into()],
+                    website: Some("https://berenzpackaging.com".into()),
+                    ..Default::default()
+                },
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn directory_search_returns_ranked_matches() {
+        let t = DirectorySearchTool::new(Some(Arc::new(test_index())));
+        let out = t
+            .execute(json!({"query": "soap", "country": "IN"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(out["count"].as_u64(), Some(1));
+        assert_eq!(out["results"][0]["company_name"], "Anil Soap Industries");
+        assert!(out["results"][0]["score"].is_number());
+    }
+
+    #[tokio::test]
+    async fn directory_search_without_snapshot_fails_clearly() {
+        let t = DirectorySearchTool::new(None);
+        let err = t
+            .execute(json!({"query": "soap"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn company_profile_by_domain_and_missing_key() {
+        let t = CompanyProfileTool::new(Some(Arc::new(test_index())));
+        let out = t
+            .execute(
+                json!({"key": "https://www.berenzpackaging.com/about"}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["found"], true);
+        assert_eq!(out["company"]["slug"], "berenz-packaging");
+
+        let out = t.execute(json!({"key": "nobody"}), &ctx()).await.unwrap();
+        assert_eq!(out["found"], false);
     }
 }

@@ -8,3 +8,4 @@ rawmate.db
 rawmate.db-*
 node_modules
 .DS_Store
+/data/

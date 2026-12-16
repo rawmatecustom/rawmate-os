@@ -16,8 +16,12 @@ tracing.workspace = true
 uuid.workspace = true
 rawmate-agent-protocol.workspace = true
 rawmate-agent-sdk.workspace = true
-rawmate-models.workspace = true
 rawmate-memory.workspace = true
+rawmate-models.workspace = true
 rawmate-events.workspace = true
 rawmate-config.workspace = true
 reqwest.workspace = true
+
+[dev-dependencies]
+rawmate-directory.workspace = true
+rawmate-tools.workspace = true

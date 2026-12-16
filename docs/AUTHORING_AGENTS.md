@@ -62,8 +62,8 @@ version:
 `tools` is an **allowlist of names**, resolved against the runtime's tool
 registry (`AgentRuntime::tools_for`). Unknown names are silently dropped from
 the model's view; calls to undeclared tools are rejected at dispatch with
-`tool_not_declared`. Registered built-ins (Phase 1): `echo`, `uuid`,
-`emit_event`, `request_approval`, `http_get`.
+`tool_not_declared`. Registered built-ins: `echo`, `uuid`, `emit_event`,
+`request_approval`, `http_get`, `directory_search`, `company_profile`.
 
 The model sees each allowed tool's name, description, and JSON Schema
 parameters. Arguments arrive as a JSON object — `additionalProperties: false`
@@ -83,6 +83,24 @@ network is configured and the event passes validation). Required args:
 All envelopes are validated (`EventEnvelope::validate`): payload ≤64KB, no
 inferred-public events, public requires attributed/public license, contact
 entities cap at `shared` without a consent reference.
+
+## directory_search / company_profile
+
+Both tools read a local directory snapshot (`.json` or `.json.gz`) configured
+by `[directory] snapshot_path` or `RAWMATE_DIRECTORY_SNAPSHOT`.
+
+- `directory_search` args: `query` (required), optional `country`, `state`,
+  `category`, and `limit` (1-50, default 10). Returns
+  `{query, count, results:[{ ...company fields, score }]}`.
+- `company_profile` args: `key` (company id, slug, or website domain; scheme/
+  www/path ignored). Returns `{found: true, company: {...},
+  source: "local-directory-snapshot"}` or `{found: false, key, message}`.
+
+If no snapshot is configured, both tools fail with a "not configured" error
+rather than returning empty results. Searches are deterministic and read only
+the snapshot. A company's own `verified` flag is data from the snapshot, not a
+RawMate verification; never emit events for companies that did not come back
+from a tool call.
 
 ## request_approval
 

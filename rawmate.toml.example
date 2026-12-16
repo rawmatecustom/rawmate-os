@@ -51,6 +51,12 @@ max_tool_rounds = 6
 run_timeout_secs = 300
 db_path = "rawmate.db"
 
+[directory]
+# Local company directory export (.json or .json.gz) for directory_search and
+# company_profile. The file is read-only at runtime.
+# snapshot_path = "data/directory-snapshot.json.gz"
+# Or set RAWMATE_DIRECTORY_SNAPSHOT. Without it, those tools fail clearly.
+
 [network]
 # Official RawMate network — uncomment + set RAWMATE_TOKEN to enable sync
 # and central tools (directory search, enrichment).

@@ -40,12 +40,38 @@ Offline by default: runs, events, and history persist to local SQLite
 (`~/.rawmate/rawmate.db`). Point `network.api_base_url` + `RAWMATE_TOKEN` at
 the official RawMate API to sync events and unlock directory/enrichment tools.
 
+## Directory tools (local snapshot)
+
+`directory_search` and `company_profile` run fully offline against a local
+directory export (`.json` or `.json.gz`):
+
+```sh
+# option 1: environment variable
+export RAWMATE_DIRECTORY_SNAPSHOT=data/directory-snapshot.json.gz
+
+# option 2: rawmate.toml
+# [directory]
+# snapshot_path = "data/directory-snapshot.json.gz"
+```
+
+```sh
+rawmate doctor   # prints: directory: OK (N companies, path)
+rawmate run --agent agents/examples/buyer-discovery/agent.json \
+  "Find me a soap supplier in India"
+```
+
+Without a configured snapshot the tools fail with a clear "directory snapshot
+not configured" error instead of returning empty results. Searches are
+deterministic and read only the snapshot — no companies, prices, or contacts
+are invented.
+
 ## Repository layout
 
 ```
 crates/
   rawmate-cli            # `rawmate` binary
   rawmate-config         # layered config + secret handling
+  rawmate-directory      # local directory snapshot loader/search
   rawmate-models         # provider-agnostic model adapters (BYOK)
   rawmate-agent-protocol # manifest + event envelope contracts
   rawmate-agent-sdk      # Agent/Tool traits for custom agents

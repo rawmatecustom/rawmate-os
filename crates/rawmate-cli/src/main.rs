@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rawmate_agent_sdk::{ApprovalGate, EventSink};
 use rawmate_config::Config;
+use rawmate_directory::DirectoryIndex;
 use rawmate_events::{sync_from_config, EventSync};
 use rawmate_memory::Memory;
 use rawmate_runtime::{
@@ -223,10 +224,58 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
             "offline (no api_base_url)"
         }
     );
+    match directory_snapshot_path(cfg) {
+        None => {
+            println!("  directory: not configured (directory_search/company_profile will error)")
+        }
+        Some(path) => match DirectoryIndex::load(&path) {
+            Ok(index) => println!(
+                "  directory: OK ({} companies, {})",
+                index.len(),
+                path.display()
+            ),
+            Err(e) => {
+                println!("  directory: FAIL {e}");
+                ok = false;
+            }
+        },
+    }
     if !ok {
         anyhow::bail!("doctor found problems");
     }
     Ok(())
+}
+
+/// Effective directory snapshot path: config file, then RAWMATE_DIRECTORY_SNAPSHOT.
+fn directory_snapshot_path(cfg: &Config) -> Option<PathBuf> {
+    let env_path = std::env::var("RAWMATE_DIRECTORY_SNAPSHOT").ok();
+    let raw = cfg
+        .directory
+        .snapshot_path
+        .as_deref()
+        .or(env_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(PathBuf::from(raw))
+}
+
+fn load_directory_index(cfg: &Config) -> Result<Option<Arc<DirectoryIndex>>> {
+    let Some(path) = directory_snapshot_path(cfg) else {
+        return Ok(None);
+    };
+    if !path.is_file() {
+        anyhow::bail!(
+            "directory snapshot not found: {} (set [directory] snapshot_path or RAWMATE_DIRECTORY_SNAPSHOT)",
+            path.display()
+        );
+    }
+    let index = DirectoryIndex::load(&path)?;
+    tracing::info!(
+        path = %path.display(),
+        companies = index.len(),
+        "loaded directory snapshot"
+    );
+    Ok(Some(Arc::new(index)))
 }
 
 fn cmd_agents(dir: &Path) -> Result<()> {
@@ -272,7 +321,8 @@ async fn cmd_run(
         Arc::new(CliApprovalGate)
     };
 
-    let tools = default_tools(None);
+    let directory = load_directory_index(cfg)?;
+    let tools = default_tools(None, directory);
     let runtime = AgentRuntime::new(memory, cfg.clone(), tools, events, approvals);
 
     let mut history = Vec::new();
