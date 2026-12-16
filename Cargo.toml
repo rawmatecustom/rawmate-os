@@ -11,6 +11,7 @@ members = [
     "crates/rawmate-events",
     "crates/rawmate-tools",
     "crates/rawmate-runtime",
+    "crates/rawmate-network",
 ]
 
 [workspace.package]
@@ -29,11 +30,15 @@ rawmate-memory = { path = "crates/rawmate-memory" }
 rawmate-events = { path = "crates/rawmate-events" }
 rawmate-tools = { path = "crates/rawmate-tools" }
 rawmate-runtime = { path = "crates/rawmate-runtime" }
+rawmate-network = { path = "crates/rawmate-network" }
 
 anyhow = "1"
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
+hex = "0.4"
+sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

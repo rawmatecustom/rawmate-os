@@ -104,6 +104,20 @@ enum Command {
     },
     /// Create or show the local installation identity
     Install,
+    /// Run the reference ingest server (local Phase 2b stub)
+    Server {
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+    },
+    /// Issue a scoped ingest token from the reference server
+    Token {
+        /// Comma-separated scopes (default: events:write)
+        #[arg(long, value_delimiter = ',', default_value = "events:write")]
+        scopes: Vec<String>,
+        /// Token lifetime in seconds (optional)
+        #[arg(long)]
+        expires_in_secs: Option<i64>,
+    },
     /// Push queued events to the official RawMate network (needs config)
     Sync,
 }
@@ -151,6 +165,11 @@ async fn main() -> Result<()> {
         }
         Command::Sync => cmd_sync(&cfg).await?,
         Command::Install => cmd_install(&cfg)?,
+        Command::Server { port } => cmd_server(port).await?,
+        Command::Token {
+            scopes,
+            expires_in_secs,
+        } => cmd_token_issue(&cfg, &scopes, expires_in_secs).await?,
     }
     Ok(())
 }
@@ -560,6 +579,65 @@ fn ensure_installation(cfg: &Config) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     memory.kv_set("installation_id", &json!(id))?;
     Ok(id)
+}
+
+async fn cmd_server(port: u16) -> Result<()> {
+    let admin = std::env::var("RAWMATE_ADMIN_TOKEN").unwrap_or_else(|_| Uuid::new_v4().to_string());
+    println!("admin token: {admin}");
+    println!("(generated; set RAWMATE_ADMIN_TOKEN to control it)");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("bind 127.0.0.1:{port}"))?;
+    println!("ingest server: http://127.0.0.1:{port}");
+    rawmate_network::serve(listener, rawmate_network::state(admin)).await
+}
+
+async fn cmd_token_issue(
+    cfg: &Config,
+    scopes: &[String],
+    expires_in_secs: Option<i64>,
+) -> Result<()> {
+    let base = cfg
+        .network
+        .api_base_url
+        .as_deref()
+        .context("set [network] api_base_url in rawmate.toml")?;
+    let admin_env = cfg
+        .network
+        .admin_token_env
+        .as_deref()
+        .unwrap_or("RAWMATE_ADMIN_TOKEN");
+    let admin = std::env::var(admin_env).with_context(|| format!("set {admin_env}"))?;
+    let installation = ensure_installation(cfg)?;
+    let url = format!(
+        "{}/api/v1/installations/{}/tokens",
+        base.trim_end_matches('/'),
+        installation
+    );
+    let res = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(admin)
+        .json(&json!({
+            "scopes": scopes,
+            "expires_in_secs": expires_in_secs,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !res.status().is_success() {
+        let body = res.text().await.unwrap_or_default();
+        anyhow::bail!("token issuance failed: {body}");
+    }
+    let body: Value = res.json().await.context("parse token response")?;
+    let token = body["token"]
+        .as_str()
+        .context("server did not return a token")?;
+    println!("token: {token}");
+    println!("scopes: {}", scopes.join(","));
+    println!(
+        "store this in the env var named by [network] token_env (usually RAWMATE_TOKEN) or your secret store."
+    );
+    Ok(())
 }
 
 async fn cmd_sync(cfg: &Config) -> Result<()> {

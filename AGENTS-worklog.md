@@ -156,8 +156,8 @@ Status: in progress.
   and 401 rejection. Events crate: 6 tests; runtime: 3; workspace gate clean
   (43 tests).
 
-Limitation: `agent_version` is not persisted locally (sent as null on sync);
-token issuance/scopes and server-side enforcement remain Phase 2b.
+Limitation: `agent_version` was not persisted and token issuance was not
+wired at that point; Items 10 and 12 below address those.
 
 ### Item 10 — persist agent_version (complete)
 
@@ -167,3 +167,23 @@ token issuance/scopes and server-side enforcement remain Phase 2b.
 - The runtime sync now sends the stored version; a runtime test asserts
   `1.2.3` reaches the sync implementation.
 - Tests: memory/runtime suite green (43), fmt/clippy/build clean.
+
+### Item 12 — reference ingest server + scoped token issuance (complete)
+
+- New `rawmate-network` crate (axum): admin endpoint mints `rmt_` tokens and
+  stores only SHA-256 hashes; token issuance assigns a tenant and scopes.
+  Ingest validates the bearer, requires `events:write`, binds the event to the
+  token's installation, validates the envelope, and dedupes on
+  (installation_id, idempotency_key). Response includes accepted/duplicates/
+  rejected, tenant_id, and per-event errors.
+- CLI: `rawmate server [--port]` and `rawmate token [--scopes,
+  --expires-in-secs]`; config gains `[network] admin_token_env`.
+- Tests: accept + intra-batch dedupe + repeat dedupe; 403 for missing scope,
+  401 for bad token, rejected for invalid events and installation mismatch.
+  Workspace: 45 tests, fmt/clippy/build clean.
+- CLI smoke: healthz ok, token issued, sync online reports 0 queued, sync
+  without a token falls back to offline.
+
+Limitations: in-memory state (restart invalidates tokens), no TLS/persistence/
+rate limiting; production needs the real platform service. Token issuance is
+wired to the reference server only.

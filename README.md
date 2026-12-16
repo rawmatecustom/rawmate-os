@@ -87,6 +87,23 @@ sync. Every event carries the installation id so the server can dedupe and
 attribute it. Without `api_base_url`/`token_env`, sync is offline and nothing
 leaves the machine.
 
+### Reference ingest server (Phase 2b, local)
+
+```sh
+rawmate server --port 8797
+# in another shell:
+export RAWMATE_ADMIN_TOKEN=...
+rawmate token --scopes events:write
+export RAWMATE_TOKEN=...   # token printed by the command
+rawmate sync
+```
+
+`rawmate token` calls the server's admin endpoint with the token named by
+`[network] admin_token_env` (default `RAWMATE_ADMIN_TOKEN`). The reference
+server keeps installations/tokens in memory, so restarting it invalidates them;
+it is a contract stub, not a production service (no TLS, persistence, or rate
+limiting).
+
 ## Repository layout
 
 ```

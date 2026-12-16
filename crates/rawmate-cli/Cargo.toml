@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -28,3 +29,4 @@ rawmate-memory.workspace = true
 rawmate-events.workspace = true
 rawmate-tools.workspace = true
 rawmate-runtime.workspace = true
+rawmate-network.workspace = true

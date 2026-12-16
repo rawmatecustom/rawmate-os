@@ -155,6 +155,9 @@ pub struct NetworkConfig {
     /// Env var holding the install/API token (rmt_...).
     #[serde(default)]
     pub token_env: Option<String>,
+    /// Env var holding the admin token used by `rawmate token issue`.
+    #[serde(default)]
+    pub admin_token_env: Option<String>,
     /// Reserved for a future remote snapshot endpoint. The CLI does not download
     /// from this yet; use `[directory] snapshot_path` for offline search.
     #[serde(default)]
