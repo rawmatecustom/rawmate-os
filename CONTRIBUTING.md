@@ -24,7 +24,8 @@ merges, and `cargo fmt` must produce no diff. CI enforces both.
 
 ```
 crates/
-  rawmate-cli            # `rawmate` binary (init, doctor, agents, run, runs, events, sync)
+  rawmate-cli            # `rawmate` binary (init, doctor, agents, run, runs, events,
+                         # directory, install, server, token, emit, sync)
   rawmate-config         # layered config + secret handling + redact_secrets()
   rawmate-models         # provider-agnostic model adapters (BYOK)
   rawmate-agent-protocol # manifest + event envelope contracts (the schema)
@@ -32,19 +33,25 @@ crates/
   rawmate-runtime        # tool-loop execution, approvals, persistence
   rawmate-memory         # local SQLite store (runs, events, kv)
   rawmate-events         # event validation + network sync client
-  rawmate-tools          # built-in tools (echo, uuid, emit_event, request_approval, http_get)
-agents/examples/         # first-party example agents (hello-buyer)
+  rawmate-tools          # built-in tools (echo, uuid, emit_event, request_approval,
+                         # http_get, directory_search, company_profile)
+  rawmate-directory      # local snapshot index used by the directory tools
+  rawmate-network        # reference ingest server (axum, scoped rmt_ tokens)
+agents/examples/         # first-party example agents (hello-buyer, buyer-discovery,
+                         # supplier-discovery)
 docs/                    # specs and authoring guides
 rawmate.toml.example     # starter config
 ```
 
-Tests live inline in each crate (`#[cfg(test)]` modules); there is no separate
-tests/ directory yet.
+Tests live inline in each crate (`#[cfg(test)]` modules) and in
+`crates/*/tests/` for integration/e2e (CLI e2e, ingest, directory tools,
+sync identity). There is no top-level `tests/` directory.
 
-Dependency direction is one-way: `cli → runtime → {tools, memory, models, events,
-agent-sdk, agent-protocol, config}`. Lower crates must not depend on higher ones.
-Keep it that way — put shared contracts in `rawmate-agent-protocol` or
-`rawmate-agent-sdk`, not in `runtime`.
+Dependency direction is one-way: `cli → runtime, network, memory, config,
+directory, events, tools, models, protocol, sdk`; `runtime → memory, models,
+events, protocol, sdk, config`; `tools → directory`; `events → protocol/config`.
+Lower crates must not depend on higher ones. Keep it that way — put shared
+contracts in `rawmate-agent-protocol` or `rawmate-agent-sdk`, not in `runtime`.
 
 ## Pull request expectations
 
@@ -62,8 +69,9 @@ Keep it that way — put shared contracts in `rawmate-agent-protocol` or
 ## Adding a model provider adapter
 
 1. Add a module under `crates/rawmate-models/src/` implementing
-   `ModelProvider` (`name`, `model`, `capabilities`, `chat`). Look at
-   `openai_compatible.rs` for the simplest case — most providers are just an
+   `ModelProvider` (`name`, `model`, `capabilities`, `chat`). Look at the
+   OpenAI-compatible adapter in `lib.rs` (there is no separate
+   `openai_compatible.rs` file yet) — most providers are just an
    OpenAI-compatible endpoint with a different `base_url` and no new code.
 2. Register the `kind` in `build_provider` (`crates/rawmate-models/src/lib.rs`).
 3. Add a default model in `default_model_for`.
@@ -90,6 +98,7 @@ Keep it that way — put shared contracts in `rawmate-agent-protocol` or
 ## Adding an agent
 
 Prompt agents need no code: drop `agent.json` + optional `system_prompt.md`
-under `agents/` — see `docs/AUTHORING_AGENTS.md` and
-`agents/examples/hello-buyer/`. Custom Rust agents implement
-`rawmate_agent_sdk::Agent` and register through `AgentRuntime::run_agent` paths.
+under `agents/` — see `docs/AUTHORING_AGENTS.md` and the examples.
+Custom Rust agents implement `rawmate_agent_sdk::Agent`; the CLI currently runs
+prompt manifests only, so expose a runtime entry point (there is no
+`AgentRuntime::run_agent` yet) before adding that path.

@@ -51,7 +51,7 @@ prices, or contacts.
   ingest server, CLI emit + end-to-end sync test.
 - Phase 6 slice — items 1–8: directory crate, tools, discovery examples,
   http allowlist, CLI directory command, pagination/company_type.
-- Docs/security — AGENTS/MANIFEST/AUTHORING/README/FIRST_MILESTONE
+- Docs/security — AGENTS/MANIFEST/AUTHORING/README/FIRST_MILESTONE/CONTRIBUTING
   corrections; Google API key moved to a header with a regression test.
 - Not started in this repo — Phase 4 enrichment gateway, Phases 7–11.
 - Caveat: the roadmap's gate rule is not being followed literally; Phase 2/3
