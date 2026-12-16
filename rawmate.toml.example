@@ -58,7 +58,8 @@ db_path = "rawmate.db"
 # Or set RAWMATE_DIRECTORY_SNAPSHOT. Without it, those tools fail clearly.
 
 [network]
-# Official RawMate network — uncomment + set RAWMATE_TOKEN to enable sync
-# and central tools (directory search, enrichment).
+# Official RawMate network — set api_base_url + RAWMATE_TOKEN to enable event
+# sync. Agent tools for the live directory/enrichment API land with the
+# production service; until then directory tools use the local snapshot above.
 # api_base_url = "https://www.rawmatecustom.com"
 # token_env = "RAWMATE_TOKEN"
