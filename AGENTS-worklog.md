@@ -158,3 +158,12 @@ Status: in progress.
 
 Limitation: `agent_version` is not persisted locally (sent as null on sync);
 token issuance/scopes and server-side enforcement remain Phase 2b.
+
+### Item 10 — persist agent_version (complete)
+
+- `events` gains an `agent_version` column; `insert_event`/`unsynced_events`
+  and the sync reconstruction use it. Existing databases get an additive
+  `ALTER TABLE` via `ensure_column` in `migrate`.
+- The runtime sync now sends the stored version; a runtime test asserts
+  `1.2.3` reaches the sync implementation.
+- Tests: memory/runtime suite green (43), fmt/clippy/build clean.

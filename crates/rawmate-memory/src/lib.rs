@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[r#"
         event_id TEXT PRIMARY KEY,
         idempotency_key TEXT NOT NULL,
         agent_id TEXT NOT NULL,
+        agent_version TEXT,
         event_type TEXT NOT NULL,
         entity_type TEXT NOT NULL,
         entity_id TEXT NOT NULL,
@@ -81,6 +82,7 @@ pub struct StoredEvent {
     pub event_id: String,
     pub idempotency_key: String,
     pub agent_id: String,
+    pub agent_version: Option<String>,
     pub event_type: String,
     pub entity_type: String,
     pub entity_id: String,
@@ -94,6 +96,20 @@ pub struct StoredEvent {
 
 pub struct Memory {
     conn: Mutex<Connection>,
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|name| name.ok().as_deref() == Some(column));
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn now() -> String {
@@ -138,6 +154,8 @@ impl Memory {
         for sql in MIGRATIONS {
             conn.execute_batch(sql).context("migration")?;
         }
+        // Additive migration for databases created before agent_version existed.
+        ensure_column(&conn, "events", "agent_version", "TEXT")?;
         Ok(())
     }
 
@@ -290,13 +308,14 @@ impl Memory {
         let lic = lic.trim_matches('"').to_string();
         let n = conn.execute(
             "INSERT OR IGNORE INTO events
-             (event_id, idempotency_key, agent_id, event_type, entity_type, entity_id,
+             (event_id, idempotency_key, agent_id, agent_version, event_type, entity_type, entity_id,
               payload, provenance, visibility, license_scope, synced, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12)",
             params![
                 e.event_id,
                 e.idempotency_key,
                 e.agent_id,
+                e.agent_version.clone(),
                 e.event_type,
                 e.entity.entity_type,
                 e.entity.id,
@@ -313,8 +332,8 @@ impl Memory {
     pub fn unsynced_events(&self, limit: usize) -> Result<Vec<StoredEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT event_id, idempotency_key, agent_id, event_type, entity_type,
-                    entity_id, payload, provenance, visibility, license_scope,
+            "SELECT event_id, idempotency_key, agent_id, agent_version, event_type,
+                    entity_type, entity_id, payload, provenance, visibility, license_scope,
                     synced, created_at
              FROM events WHERE synced = 0 ORDER BY created_at LIMIT ?1",
         )?;
@@ -324,15 +343,16 @@ impl Memory {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, String>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -342,15 +362,16 @@ impl Memory {
                 event_id: t.0,
                 idempotency_key: t.1,
                 agent_id: t.2,
-                event_type: t.3,
-                entity_type: t.4,
-                entity_id: t.5,
-                payload: serde_json::from_str(&t.6).unwrap_or(Value::Null),
-                provenance: serde_json::from_str(&t.7).unwrap_or(Value::Null),
-                visibility: t.8,
-                license_scope: t.9,
-                synced: t.10 != 0,
-                created_at: parse_ts(&t.11).unwrap_or_else(Utc::now),
+                agent_version: t.3,
+                event_type: t.4,
+                entity_type: t.5,
+                entity_id: t.6,
+                payload: serde_json::from_str(&t.7).unwrap_or(Value::Null),
+                provenance: serde_json::from_str(&t.8).unwrap_or(Value::Null),
+                visibility: t.9,
+                license_scope: t.10,
+                synced: t.11 != 0,
+                created_at: parse_ts(&t.12).unwrap_or_else(Utc::now),
             })
             .collect())
     }

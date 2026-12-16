@@ -9,7 +9,7 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 fn env() -> EventEnvelope {
-    EventEnvelope::new(
+    let mut e = EventEnvelope::new(
         "agent",
         None,
         "company.discovered",
@@ -24,7 +24,9 @@ fn env() -> EventEnvelope {
             inferred: false,
         },
         Visibility::Private,
-    )
+    );
+    e.agent_version = Some("1.2.3".into());
+    e
 }
 
 #[derive(Debug)]
@@ -78,6 +80,7 @@ async fn sync_stamps_installation_id_and_marks_events_synced() {
     let sent = seen.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].installation_id.as_deref(), Some("install-1"));
+    assert_eq!(sent[0].agent_version.as_deref(), Some("1.2.3"));
     assert_eq!(sent[0].event_id, e.event_id);
     assert!(memory.unsynced_events(10).unwrap().is_empty());
 }

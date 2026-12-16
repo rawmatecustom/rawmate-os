@@ -451,7 +451,7 @@ impl AgentRuntime {
                     "event_id": e.event_id,
                     "idempotency_key": e.idempotency_key,
                     "agent_id": e.agent_id,
-                    "agent_version": None::<String>,
+                    "agent_version": e.agent_version,
                     "event_type": e.event_type,
                     "entity": {"type": e.entity_type, "id": e.entity_id},
                     "occurred_at": e.created_at,
