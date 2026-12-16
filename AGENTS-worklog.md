@@ -43,6 +43,20 @@ tests).
 a clear "directory snapshot not configured" error. They never invent companies,
 prices, or contacts.
 
+## Phase index (as of 2026-12-16)
+
+- Phase 1 scaffold — complete (80abb3a); extended by the directory and sync
+  slices below.
+- Phase 2/3 stubs — items 9–13: installation identity, agent_version, reference
+  ingest server, CLI emit + end-to-end sync test.
+- Phase 6 slice — items 1–8: directory crate, tools, discovery examples,
+  http allowlist, CLI directory command, pagination/company_type.
+- Docs/security — AGENTS/MANIFEST/AUTHORING/README/FIRST_MILESTONE
+  corrections; Google API key moved to a header with a regression test.
+- Not started in this repo — Phase 4 enrichment gateway, Phases 7–11.
+- Caveat: the roadmap's gate rule is not being followed literally; Phase 2/3
+  stubs and Phase 6 tools landed before Phase 1 acceptance and P0.2.
+
 ## Work log
 
 ### 2026-12-16 — docs xcheck (AGENTS.md vs code)

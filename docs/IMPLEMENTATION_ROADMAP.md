@@ -4,6 +4,54 @@ Phase 0 deliverable. Reconciles spec Part 18 with verified current state.
 Each phase lists: objective, what exists, work items, acceptance criteria,
 risks. Phases are gates — do not start N+1 until N's criteria pass.
 
+> **Status as of 2026-12-16:** this is the original plan, not a status board.
+> The repo has moved past several phases. Use the status map below before
+> treating the phases as a work queue; `AGENTS-worklog.md` is the more current
+> running record.
+
+---
+
+## Status (2026-12-16, verified against the tree)
+
+- **Pre-flight** — P0.1 not done for the production repo: the Dec-5 pivot is
+  still uncommitted (550 changed paths as of 2026-12-16); the OS repo itself
+  is clean. P0.2 not done: `20261214_agent_infrastructure.sql` and
+  `20261216_network_events.sql` exist but are unapplied (SECURITY.md,
+  CURRENT_STATE.md). P0.3 not recorded. P0.4 partial: workspace, LICENSE,
+  README and CI exist; no git remote/public host yet.
+- **Phase 1** — done in substance: 11-crate workspace, BYOK adapters, CLI,
+  SQLite runs/events/KV, CI, Dockerfile/compose. Verified: 50 tests pass, fmt
+  and clippy clean, `doctor` and a zero-key mock run work. Not verified: Docker
+  build, live-provider run. Deviations: rusqlite not sqlx; no `logs` command
+  (runs/run-show/events); repo not public.
+- **Phase 2** — partial. Local installation ID and a reference ingest server
+  (scoped hashed tokens, dedupe, end-to-end CLI sync test) exist. Missing:
+  register/heartbeat/revoke, rate limiting, applied migrations.
+- **Phase 3** — partial. Event envelope, local queue and `emit_event` work;
+  reference ingest implements the contract in memory. Missing: `network_events`
+  table/tenant enforcement, identity/contact tables, contribution queue, and
+  automatic `agent.run.*` emission (not in the runtime).
+- **Phase 4** — not started in this repo. The TS enrichment pipeline exists,
+  but there is no agent-facing gateway or margin ledger here.
+- **Phase 5** — core done: manifest loader/validator, 7 built-in tools, tool
+  loop, run persistence, `request_approval`. Missing: workflow engine/handoffs/
+  retries/cancel/resume, snapshot download, manifest-driven hard approval
+  gates (approvals are informational; the tool must be called). Live OpenAI
+  run not verified.
+- **Phase 6** — manifests and directory tools done (`hello-buyer`,
+  `buyer-discovery`, `supplier-discovery`). Acceptance not met: only local
+  snapshot and scripted/mock e2e; no live-directory end-to-end run.
+- **Phases 7–11** — not started: no matching crate, commercial/order tables,
+  aggregation, or agent registry/compatibility suite.
+- **Cross-cutting** — OSS readiness partial (LICENSE/README/CI; no public
+  remote, gitleaks/NOTICE not verified). SEO recovery is work on the TS product,
+  not this repo. Docs debt remains (this roadmap, FIRST_MILESTONE annotated,
+  CURRENT_STATE describes the TS repo).
+
+The preamble's gate rule is not being followed literally: Phase 2/3 stubs and
+Phase 6 directory tools landed before Phase 1 Docker/live acceptance and before
+P0.2.
+
 ---
 
 ## Pre-flight (blocking, ~days not weeks)
