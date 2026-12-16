@@ -58,6 +58,11 @@ Status: in progress.
 4. Docs, example config, full fmt/clippy/test/build verification. — done
    (32 workspace tests pass; clippy/fmt/build clean)
 5. This work log updated per item. — done
+6. Wire `network.http_allow_hosts` into `http_get` (defaults + extras,
+   subdomain matching, CLI passthrough). — done (8 tool tests incl. a local
+   HTTP server test; full gate green)
+7. Add `rawmate directory search/profile` CLI command + shared company JSON
+   helper. — done (manual search/profile/no-query smoke; full gate green)
 
 ### Item 1 — `rawmate-directory` crate (complete)
 
@@ -97,7 +102,29 @@ Status: in progress.
 - `docs/AUTHORING_AGENTS.md`: built-in tool list + directory tool contract.
 - `rawmate.toml.example`: `[directory] snapshot_path` documentation.
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` (32 tests), and release build all clean.
+  `cargo test --workspace` (32 at that point; 36 now), and release build all clean.
 - CLI smoke: `doctor` reports `directory: OK (30418 companies, ...)`;
   `agents` lists both discovery agents with the new tools; a mock-provider run
   of the buyer agent completes.
+
+### Follow-up — wire `network.http_allow_hosts` (complete)
+
+- `default_tools` now takes extra http hosts and builds the allowlist from
+  defaults (`example.com`, `rawmatecustom.com`) + configured extras.
+- Extracted `is_allowed_host` (exact or `.suffix` match) and use it in
+  `http_get`; added `HttpGetTool::allowed_hosts` and `default_http_hosts`.
+- CLI passes `cfg.network.http_allow_hosts` into the registry and `doctor`
+  prints the effective allowlist.
+- Tests: exact/subdomain/negative allowlist cases, host-list construction,
+  and a real localhost HTTP request proving a configured host is allowed.
+  Tools crate: 9 tests pass; workspace gate clean (36 tests).
+
+### Follow-up 2 — `rawmate directory` CLI command (complete)
+
+- `rawmate directory --query ... --country/--state/--category/--limit` prints
+  scored JSON results; `--profile <id|slug|domain>` prints one record or
+  `{"found": false, ...}`. Missing snapshot/query exits with a clear error.
+- `company_json` moved into `rawmate-directory` and shared by the tools and CLI.
+- Smoke against the 30,418-company snapshot: search "soap" in IN returns
+  Anil Soap Industries (score 400); profile by id returns the full record;
+  missing key returns `found: false`; missing query errors clearly.

@@ -7,7 +7,7 @@ use rawmate_agent_protocol::{
     EventEnvelope, LicenseScope, Provenance, ProvenanceMethod, Visibility,
 };
 use rawmate_agent_sdk::{Tool, ToolContext, ToolError};
-use rawmate_directory::{Company, DirectoryIndex, SearchQuery};
+use rawmate_directory::{company_json, DirectoryIndex, SearchQuery};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -67,6 +67,18 @@ impl HttpGetTool {
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
+
+    pub fn allowed_hosts(&self) -> &[String] {
+        &self.allowed_hosts
+    }
+}
+
+/// Exact host or subdomain match. Entries are hostnames; `sub.example.com`
+/// matches allowlist entry `example.com`.
+fn is_allowed_host(host: &str, allowed: &[String]) -> bool {
+    allowed
+        .iter()
+        .any(|h| host == h.as_str() || host.ends_with(&format!(".{h}")))
 }
 
 #[async_trait]
@@ -91,11 +103,7 @@ impl Tool for HttpGetTool {
             return Err(ToolError::InvalidArgs("only http/https".into()));
         }
         let host = parsed.host_str().unwrap_or("").to_lowercase();
-        if !self
-            .allowed_hosts
-            .iter()
-            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
-        {
+        if !is_allowed_host(&host, &self.allowed_hosts) {
             return Err(ToolError::InvalidArgs(format!(
                 "host '{host}' not allowlisted"
             )));
@@ -304,15 +312,6 @@ fn directory_not_configured() -> ToolError {
     )
 }
 
-/// Full stored record for a company, plus an optional search score.
-fn company_json(c: &Company, score: Option<u64>) -> Value {
-    let mut value = serde_json::to_value(c).expect("Company serializes");
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("score".into(), json!(score));
-    }
-    value
-}
-
 /// Search the local directory. Requires a loaded snapshot; it never returns
 /// empty results silently when no data is configured.
 pub struct DirectorySearchTool {
@@ -440,20 +439,26 @@ impl Tool for CompanyProfileTool {
     }
 }
 
+/// Built-in http_get hosts plus any configured extras.
+pub fn default_http_hosts(http_extra_hosts: Vec<String>) -> Vec<String> {
+    let mut hosts = vec!["example.com".to_string(), "rawmatecustom.com".to_string()];
+    hosts.extend(http_extra_hosts);
+    hosts
+}
+
 /// The default tool registry.
 pub fn default_tools(
     installation_id: Option<String>,
     directory: Option<Arc<DirectoryIndex>>,
+    http_extra_hosts: Vec<String>,
 ) -> Vec<Arc<dyn Tool>> {
+    let http_hosts = default_http_hosts(http_extra_hosts);
     vec![
         Arc::new(EchoTool),
         Arc::new(UuidTool),
         Arc::new(EmitEventTool::new(installation_id)),
         Arc::new(RequestApprovalTool),
-        Arc::new(HttpGetTool::new(vec![
-            "example.com".into(),
-            "rawmatecustom.com".into(),
-        ])),
+        Arc::new(HttpGetTool::new(http_hosts)),
         Arc::new(DirectorySearchTool::new(directory.clone())),
         Arc::new(CompanyProfileTool { index: directory }),
     ]
@@ -531,6 +536,52 @@ mod tests {
         let t = HttpGetTool::new(vec!["allowed.com".into()]);
         let err = t.execute(json!({"url":"https://evil.com/x"}), &ctx()).await;
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn http_allow_hosts_match_exact_and_subdomains() {
+        let allowed = vec!["example.com".into(), "partner.example".into()];
+        assert!(is_allowed_host("example.com", &allowed));
+        assert!(is_allowed_host("sub.partner.example", &allowed));
+        assert!(!is_allowed_host("partner.example.evil.com", &allowed));
+        assert!(!is_allowed_host("evil.com", &allowed));
+    }
+
+    #[test]
+    fn default_http_hosts_include_extras() {
+        let hosts = default_http_hosts(vec!["partner.example".into()]);
+        assert!(hosts.iter().any(|h| h == "partner.example"));
+        assert!(hosts.iter().any(|h| h == "rawmatecustom.com"));
+        assert!(hosts.iter().any(|h| h == "example.com"));
+    }
+
+    #[tokio::test]
+    async fn default_tools_http_get_allows_configured_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let response =
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nokhello";
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let tools = default_tools(None, None, vec!["127.0.0.1".into()]);
+        let http = tools
+            .iter()
+            .find(|t| t.name() == "http_get")
+            .expect("http_get registered");
+        let out = http
+            .execute(json!({"url": format!("http://{addr}/")}), &ctx())
+            .await
+            .unwrap();
+
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["body"], "okhello");
+        server.join().unwrap();
     }
 
     fn test_index() -> DirectoryIndex {

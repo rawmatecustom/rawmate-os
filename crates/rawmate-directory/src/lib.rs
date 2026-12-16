@@ -5,6 +5,7 @@
 //! records — an empty result or a failed lookup means "not in this snapshot".
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::Path;
 
 /// Top-level snapshot envelope. `reviews` and `catalogue` are intentionally
@@ -209,6 +210,15 @@ impl DirectoryIndex {
                 })
             })
     }
+}
+
+/// Full stored record for a company, plus an optional search score.
+pub fn company_json(c: &Company, score: Option<u64>) -> Value {
+    let mut value = serde_json::to_value(c).expect("Company serializes");
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("score".into(), json!(score));
+    }
+    value
 }
 
 fn is_gzip(bytes: &[u8]) -> bool {

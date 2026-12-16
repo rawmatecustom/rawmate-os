@@ -58,6 +58,10 @@ export RAWMATE_DIRECTORY_SNAPSHOT=data/directory-snapshot.json.gz
 rawmate doctor   # prints: directory: OK (N companies, path)
 rawmate run --agent agents/examples/buyer-discovery/agent.json \
   "Find me a soap supplier in India"
+
+# Or query the snapshot directly:
+rawmate directory --query soap --country IN --limit 10
+rawmate directory --profile <id|slug|domain>
 ```
 
 Without a configured snapshot the tools fail with a clear "directory snapshot

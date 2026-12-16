@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rawmate_agent_sdk::{ApprovalGate, EventSink};
 use rawmate_config::Config;
-use rawmate_directory::DirectoryIndex;
+use rawmate_directory::{company_json, DirectoryIndex, SearchQuery};
 use rawmate_events::{sync_from_config, EventSync};
 use rawmate_memory::Memory;
 use rawmate_runtime::{
@@ -74,6 +74,27 @@ enum Command {
         #[arg(long)]
         pending: bool,
     },
+    /// Search the local directory snapshot or look up one company
+    Directory {
+        /// Keyword to search for (omit when using --profile)
+        #[arg(long)]
+        query: Option<String>,
+        /// ISO country code (e.g. US or IN)
+        #[arg(long)]
+        country: Option<String>,
+        /// State/province code or name
+        #[arg(long)]
+        state: Option<String>,
+        /// Category fragment
+        #[arg(long)]
+        category: Option<String>,
+        /// Max results (1-50, default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+        /// Look up one company by id, slug, or domain instead of searching
+        #[arg(long)]
+        profile: Option<String>,
+    },
     /// Push queued events to the official RawMate network (needs config)
     Sync,
 }
@@ -98,6 +119,14 @@ async fn main() -> Result<()> {
         Command::Runs { limit } => cmd_runs(&cfg, limit)?,
         Command::RunShow { id } => cmd_run_show(&cfg, &id)?,
         Command::Events { limit, pending } => cmd_events(&cfg, limit, pending)?,
+        Command::Directory {
+            query,
+            country,
+            state,
+            category,
+            limit,
+            profile,
+        } => cmd_directory(&cfg, query, country, state, category, limit, profile)?,
         Command::Sync => cmd_sync(&cfg).await?,
     }
     Ok(())
@@ -240,6 +269,14 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
             }
         },
     }
+    println!(
+        "  http allow hosts: {}",
+        if cfg.network.http_allow_hosts.is_empty() {
+            "defaults only".to_string()
+        } else {
+            cfg.network.http_allow_hosts.join(", ")
+        }
+    );
     if !ok {
         anyhow::bail!("doctor found problems");
     }
@@ -276,6 +313,61 @@ fn load_directory_index(cfg: &Config) -> Result<Option<Arc<DirectoryIndex>>> {
         "loaded directory snapshot"
     );
     Ok(Some(Arc::new(index)))
+}
+
+fn cmd_directory(
+    cfg: &Config,
+    query: Option<String>,
+    country: Option<String>,
+    state: Option<String>,
+    category: Option<String>,
+    limit: u32,
+    profile: Option<String>,
+) -> Result<()> {
+    let index = load_directory_index(cfg)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "directory snapshot not configured; set [directory] snapshot_path or RAWMATE_DIRECTORY_SNAPSHOT"
+        )
+    })?;
+
+    if let Some(key) = profile {
+        match index.get(&key) {
+            Some(company) => println!(
+                "{}",
+                serde_json::to_string_pretty(&company_json(company, None))?
+            ),
+            None => println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "found": false,
+                    "key": key,
+                    "message": "No company with that id, slug, or domain in the configured snapshot."
+                }))?
+            ),
+        }
+        return Ok(());
+    }
+
+    let query =
+        query.ok_or_else(|| anyhow::anyhow!("--query is required unless --profile is used"))?;
+    let results = index.search_scored(&SearchQuery {
+        text: query,
+        country,
+        state,
+        category,
+        limit: limit.clamp(1, 50) as usize,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "count": results.len(),
+            "results": results
+                .iter()
+                .map(|(score, c)| company_json(c, Some(*score)))
+                .collect::<Vec<_>>()
+        }))?
+    );
+    Ok(())
 }
 
 fn cmd_agents(dir: &Path) -> Result<()> {
@@ -322,7 +414,7 @@ async fn cmd_run(
     };
 
     let directory = load_directory_index(cfg)?;
-    let tools = default_tools(None, directory);
+    let tools = default_tools(None, directory, cfg.network.http_allow_hosts.clone());
     let runtime = AgentRuntime::new(memory, cfg.clone(), tools, events, approvals);
 
     let mut history = Vec::new();

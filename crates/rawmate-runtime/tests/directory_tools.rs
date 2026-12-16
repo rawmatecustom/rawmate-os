@@ -153,7 +153,7 @@ async fn buyer_agent_uses_directory_search_then_profile() {
     let runtime = AgentRuntime::new(
         memory.clone(),
         rawmate_config::Config::default(),
-        default_tools(None, Some(Arc::new(test_index()))),
+        default_tools(None, Some(Arc::new(test_index())), vec![]),
         events,
         Arc::new(DenyAllApprovals),
     );
