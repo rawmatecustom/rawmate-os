@@ -187,3 +187,17 @@ wired at that point; Items 10 and 12 below address those.
 Limitations: in-memory state (restart invalidates tokens), no TLS/persistence/
 rate limiting; production needs the real platform service. Token issuance is
 wired to the reference server only.
+
+### Item 13 — CLI event queue + end-to-end sync test (complete)
+
+- `rawmate emit --event-type --entity-type --entity-id --payload
+  [--visibility --license-scope]` validates the envelope, stamps the current
+  installation id, and queues it locally.
+- New CLI e2e test: start the reference server, issue a token, emit an event,
+  sync (expects "Synced 1 events"), sync again (expects "Synced 0 events").
+  This closes the previous gap of never exercising the CLI path with a real
+  queued event.
+- Test fix: the e2e used a current-thread tokio runtime, so the blocking
+  `Command::output()` calls starved the in-process server. It now uses a
+  multi-threaded runtime.
+- Workspace: 46 tests, fmt/clippy/build clean.

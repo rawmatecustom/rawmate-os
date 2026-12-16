@@ -6,6 +6,9 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use rawmate_agent_protocol::{
+    EventEnvelope, LicenseScope, Provenance, ProvenanceMethod, Visibility,
+};
 use rawmate_agent_sdk::{ApprovalGate, EventSink};
 use rawmate_config::Config;
 use rawmate_directory::{company_json, DirectoryIndex, SearchQuery};
@@ -118,6 +121,21 @@ enum Command {
         #[arg(long)]
         expires_in_secs: Option<i64>,
     },
+    /// Queue a local event for sync
+    Emit {
+        #[arg(long)]
+        event_type: String,
+        #[arg(long)]
+        entity_type: String,
+        #[arg(long)]
+        entity_id: String,
+        #[arg(long)]
+        payload: String,
+        #[arg(long, default_value = "private")]
+        visibility: String,
+        #[arg(long, default_value = "private")]
+        license_scope: String,
+    },
     /// Push queued events to the official RawMate network (needs config)
     Sync,
 }
@@ -170,6 +188,22 @@ async fn main() -> Result<()> {
             scopes,
             expires_in_secs,
         } => cmd_token_issue(&cfg, &scopes, expires_in_secs).await?,
+        Command::Emit {
+            event_type,
+            entity_type,
+            entity_id,
+            payload,
+            visibility,
+            license_scope,
+        } => cmd_emit(
+            &cfg,
+            event_type,
+            entity_type,
+            entity_id,
+            payload,
+            visibility,
+            license_scope,
+        )?,
     }
     Ok(())
 }
@@ -637,6 +671,64 @@ async fn cmd_token_issue(
     println!(
         "store this in the env var named by [network] token_env (usually RAWMATE_TOKEN) or your secret store."
     );
+    Ok(())
+}
+
+fn cmd_emit(
+    cfg: &Config,
+    event_type: String,
+    entity_type: String,
+    entity_id: String,
+    payload: String,
+    visibility: String,
+    license_scope: String,
+) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let installation = ensure_installation(cfg)?;
+    let payload: Value = serde_json::from_str(&payload).context("payload must be JSON")?;
+
+    let visibility = match visibility.as_str() {
+        "private" => Visibility::Private,
+        "shared" => Visibility::Shared,
+        "public" => Visibility::Public,
+        other => anyhow::bail!("bad visibility '{other}'"),
+    };
+    let license_scope = match license_scope.as_str() {
+        "private" => LicenseScope::Private,
+        "attributed" => LicenseScope::Attributed,
+        "public" => LicenseScope::Public,
+        other => anyhow::bail!("bad license_scope '{other}'"),
+    };
+
+    let mut event = EventEnvelope::new(
+        "cli",
+        None,
+        event_type,
+        entity_type,
+        entity_id,
+        payload,
+        Provenance {
+            source: "cli".into(),
+            method: ProvenanceMethod::UserInput,
+            evidence_refs: vec![],
+            confidence: None,
+            inferred: false,
+        },
+        visibility,
+    );
+    event.installation_id = Some(installation.clone());
+    event.license_scope = license_scope;
+    event
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid event: {e}"))?;
+
+    let payload_json = serde_json::to_string(&event.payload)?;
+    let provenance_json = serde_json::to_string(&event.provenance)?;
+    if memory.insert_event(&event, &payload_json, &provenance_json)? {
+        println!("queued: {} (installation {installation})", event.event_id);
+    } else {
+        println!("already queued locally: {}", event.event_id);
+    }
     Ok(())
 }
 

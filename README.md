@@ -98,6 +98,14 @@ export RAWMATE_TOKEN=...   # token printed by the command
 rawmate sync
 ```
 
+Queue a local event with the current installation id, then send it:
+
+```sh
+rawmate emit --event-type company.discovered --entity-type company \
+  --entity-id example.com --payload '{"name":"Example"}'
+rawmate sync
+```
+
 `rawmate token` calls the server's admin endpoint with the token named by
 `[network] admin_token_env` (default `RAWMATE_ADMIN_TOKEN`). The reference
 server keeps installations/tokens in memory, so restarting it invalidates them;
