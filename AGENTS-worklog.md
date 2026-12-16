@@ -63,6 +63,8 @@ Status: in progress.
    HTTP server test; full gate green)
 7. Add `rawmate directory search/profile` CLI command + shared company JSON
    helper. — done (manual search/profile/no-query smoke; full gate green)
+8. Add pagination (`offset`) and `company_type` filtering to search, tool, and
+   CLI. — done (library/tool/CLI smoke; full gate green)
 
 ### Item 1 — `rawmate-directory` crate (complete)
 
@@ -128,3 +130,12 @@ Status: in progress.
 - Smoke against the 30,418-company snapshot: search "soap" in IN returns
   Anil Soap Industries (score 400); profile by id returns the full record;
   missing key returns `found: false`; missing query errors clearly.
+
+### Follow-up 3 — pagination and company_type (complete)
+
+- `SearchQuery` gains `offset` (0-based) and `company_type`; filters are hard
+  filters and paging is deterministic after the score/name sort.
+- `directory_search` exposes `offset`/`company_type` and echoes `offset`/
+  `limit`; the CLI exposes `--offset` and `--company-type`.
+- Tests: library pagination + type filter, tool offset/type behavior (including
+  an offset past the page), and CLI smoke on the real snapshot.

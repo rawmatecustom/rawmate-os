@@ -91,6 +91,12 @@ enum Command {
         /// Max results (1-50, default 10)
         #[arg(long, default_value_t = 10)]
         limit: u32,
+        /// 0-based result offset for pagination
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        /// Company type filter, e.g. supplier or buyer
+        #[arg(long, value_name = "COMPANY_TYPE")]
+        company_type: Option<String>,
         /// Look up one company by id, slug, or domain instead of searching
         #[arg(long)]
         profile: Option<String>,
@@ -125,8 +131,21 @@ async fn main() -> Result<()> {
             state,
             category,
             limit,
+            offset,
+            company_type,
             profile,
-        } => cmd_directory(&cfg, query, country, state, category, limit, profile)?,
+        } => {
+            let args = DirectoryQuery {
+                query,
+                country,
+                state,
+                category,
+                company_type,
+                limit,
+                offset,
+            };
+            cmd_directory(&cfg, args, profile)?
+        }
         Command::Sync => cmd_sync(&cfg).await?,
     }
     Ok(())
@@ -315,15 +334,18 @@ fn load_directory_index(cfg: &Config) -> Result<Option<Arc<DirectoryIndex>>> {
     Ok(Some(Arc::new(index)))
 }
 
-fn cmd_directory(
-    cfg: &Config,
+#[derive(Debug, Default)]
+struct DirectoryQuery {
     query: Option<String>,
     country: Option<String>,
     state: Option<String>,
     category: Option<String>,
+    company_type: Option<String>,
     limit: u32,
-    profile: Option<String>,
-) -> Result<()> {
+    offset: u32,
+}
+
+fn cmd_directory(cfg: &Config, query: DirectoryQuery, profile: Option<String>) -> Result<()> {
     let index = load_directory_index(cfg)?.ok_or_else(|| {
         anyhow::anyhow!(
             "directory snapshot not configured; set [directory] snapshot_path or RAWMATE_DIRECTORY_SNAPSHOT"
@@ -348,19 +370,26 @@ fn cmd_directory(
         return Ok(());
     }
 
-    let query =
-        query.ok_or_else(|| anyhow::anyhow!("--query is required unless --profile is used"))?;
+    let args = query;
+    let text = args
+        .query
+        .ok_or_else(|| anyhow::anyhow!("--query is required unless --profile is used"))?;
+    let limit = args.limit.clamp(1, 50) as usize;
     let results = index.search_scored(&SearchQuery {
-        text: query,
-        country,
-        state,
-        category,
-        limit: limit.clamp(1, 50) as usize,
+        text,
+        country: args.country,
+        state: args.state,
+        category: args.category,
+        company_type: args.company_type,
+        limit,
+        offset: args.offset as usize,
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "count": results.len(),
+            "limit": limit,
+            "offset": args.offset,
             "results": results
                 .iter()
                 .map(|(score, c)| company_json(c, Some(*score)))

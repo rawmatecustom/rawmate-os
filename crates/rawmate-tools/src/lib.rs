@@ -306,6 +306,17 @@ fn arg_limit(args: &Value) -> Result<usize, ToolError> {
     }
 }
 
+fn arg_offset(args: &Value) -> Result<usize, ToolError> {
+    match args.get("offset") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v as usize)
+            .ok_or_else(|| ToolError::InvalidArgs("'offset' must be an integer".into())),
+        Some(_) => Err(ToolError::InvalidArgs("'offset' must be an integer".into())),
+    }
+}
+
 fn directory_not_configured() -> ToolError {
     ToolError::Failed(
         "directory snapshot not configured; set [directory] snapshot_path or RAWMATE_DIRECTORY_SNAPSHOT".into(),
@@ -354,12 +365,22 @@ impl Tool for DirectorySearchTool {
                     "type": "string",
                     "description": "Category fragment, e.g. packaging or hotel soap"
                 },
+                "company_type": {
+                    "type": "string",
+                    "description": "Company type filter, e.g. supplier or buyer"
+                },
                 "limit": {
                     "type": "integer",
                     "description": "Max results (1-50, default 10)",
                     "minimum": 1,
                     "maximum": 50,
                     "default": 10
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "0-based result offset for pagination",
+                    "minimum": 0,
+                    "default": 0
                 }
             }),
             &["query"],
@@ -369,17 +390,23 @@ impl Tool for DirectorySearchTool {
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<Value, ToolError> {
         let index = self.index.as_ref().ok_or_else(directory_not_configured)?;
         let query_text = arg_str(&args, "query")?;
+        let offset = arg_offset(&args)?;
+        let limit = arg_limit(&args)?;
         let results = index.search_scored(&SearchQuery {
             text: query_text.clone(),
             country: optional_str(&args, "country")?,
             state: optional_str(&args, "state")?,
             category: optional_str(&args, "category")?,
-            limit: arg_limit(&args)?,
+            company_type: optional_str(&args, "company_type")?,
+            limit,
+            offset,
         });
 
         Ok(json!({
             "query": query_text,
             "count": results.len(),
+            "offset": offset,
+            "limit": limit,
             "results": results
                 .iter()
                 .map(|(score, c)| company_json(c, Some(*score)))
@@ -611,6 +638,14 @@ mod tests {
                     website: Some("https://berenzpackaging.com".into()),
                     ..Default::default()
                 },
+                Company {
+                    id: "c3".into(),
+                    slug: "test-buyer".into(),
+                    company_name: "Test Buyer LLC".into(),
+                    company_type: Some("buyer".into()),
+                    country: Some("IN".into()),
+                    ..Default::default()
+                },
             ],
         })
     }
@@ -625,6 +660,31 @@ mod tests {
         assert_eq!(out["count"].as_u64(), Some(1));
         assert_eq!(out["results"][0]["company_name"], "Anil Soap Industries");
         assert!(out["results"][0]["score"].is_number());
+    }
+
+    #[tokio::test]
+    async fn directory_search_supports_offset_and_company_type() {
+        let t = DirectorySearchTool::new(Some(Arc::new(test_index())));
+
+        let buyers = t
+            .execute(json!({"query": "test", "company_type": "buyer"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(buyers["count"].as_u64(), Some(1));
+        assert_eq!(buyers["results"][0]["company_name"], "Test Buyer LLC");
+
+        let suppliers = t
+            .execute(json!({"query": "test", "company_type": "supplier"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(suppliers["count"].as_u64(), Some(0));
+
+        let beyond_page = t
+            .execute(json!({"query": "soap", "offset": 1}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(beyond_page["count"].as_u64(), Some(0));
+        assert_eq!(beyond_page["offset"].as_u64(), Some(1));
     }
 
     #[tokio::test]

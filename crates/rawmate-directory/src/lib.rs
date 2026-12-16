@@ -63,14 +63,16 @@ pub struct Company {
 }
 
 /// A directory query. `limit` is clamped to 1..=50 by the tool; the library
-/// treats 0 as "default 10" for convenience.
+/// treats 0 as "default 10" for convenience. `offset` is 0-based.
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub text: String,
     pub country: Option<String>,
     pub state: Option<String>,
     pub category: Option<String>,
+    pub company_type: Option<String>,
     pub limit: usize,
+    pub offset: usize,
 }
 
 impl SearchQuery {
@@ -184,8 +186,11 @@ impl DirectoryIndex {
             })
         });
 
-        scored.truncate(query.effective_limit());
         scored
+            .into_iter()
+            .skip(query.offset)
+            .take(query.effective_limit())
+            .collect()
     }
 
     /// Look up by id, slug, or website domain (with or without scheme/www/path).
@@ -260,6 +265,11 @@ fn matches_filters(company: &Company, query: &SearchQuery) -> bool {
             if !ok {
                 return false;
             }
+        }
+    }
+    if let Some(kind) = query.company_type.as_deref().map(str::trim) {
+        if !kind.is_empty() && !eq_opt(kind, company.company_type.as_deref()) {
+            return false;
         }
     }
     true
@@ -426,6 +436,14 @@ mod tests {
                     scraped_at: None,
                     created_at: None,
                 },
+                Company {
+                    id: "c4".into(),
+                    slug: "test-buyer".into(),
+                    company_name: "Test Buyer LLC".into(),
+                    company_type: Some("buyer".into()),
+                    country: Some("IN".into()),
+                    ..Default::default()
+                },
             ],
         };
         DirectoryIndex::from_snapshot(snapshot)
@@ -476,6 +494,45 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].company_name, "Berenz Packaging Corporation");
         assert_eq!(results[1].company_name, "Tropical Products, Inc.");
+    }
+
+    #[test]
+    fn search_offset_pages_and_filters_by_company_type() {
+        let index = sample_index();
+
+        let page1 = index.search(&SearchQuery {
+            text: String::new(),
+            country: Some("US".into()),
+            limit: 1,
+            ..Default::default()
+        });
+        let page2 = index.search(&SearchQuery {
+            text: String::new(),
+            country: Some("US".into()),
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        });
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page1[0].id, page2[0].id);
+
+        let suppliers = index.search(&SearchQuery {
+            text: String::new(),
+            company_type: Some("supplier".into()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(suppliers.len(), 3);
+
+        let buyers = index.search(&SearchQuery {
+            text: String::new(),
+            company_type: Some("buyer".into()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(buyers.len(), 1);
+        assert_eq!(buyers[0].id, "c4");
     }
 
     #[test]

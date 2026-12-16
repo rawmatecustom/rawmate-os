@@ -90,8 +90,9 @@ Both tools read a local directory snapshot (`.json` or `.json.gz`) configured
 by `[directory] snapshot_path` or `RAWMATE_DIRECTORY_SNAPSHOT`.
 
 - `directory_search` args: `query` (required), optional `country`, `state`,
-  `category`, and `limit` (1-50, default 10). Returns
-  `{query, count, results:[{ ...company fields, score }]}`.
+  `category`, `company_type`, `limit` (1-50, default 10), and `offset`
+  (0-based pagination). Returns
+  `{query, count, offset, limit, results:[...]}`.
 - `company_profile` args: `key` (company id, slug, or website domain; scheme/
   www/path ignored). Returns `{found: true, company: {...},
   source: "local-directory-snapshot"}` or `{found: false, key, message}`.
