@@ -15,10 +15,11 @@ use rawmate_runtime::{
     load_manifest_file, AgentRuntime, CliApprovalGate, DenyAllApprovals, MemoryEventSink,
 };
 use rawmate_tools::default_tools;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(
@@ -101,6 +102,8 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Create or show the local installation identity
+    Install,
     /// Push queued events to the official RawMate network (needs config)
     Sync,
 }
@@ -147,6 +150,7 @@ async fn main() -> Result<()> {
             cmd_directory(&cfg, args, profile)?
         }
         Command::Sync => cmd_sync(&cfg).await?,
+        Command::Install => cmd_install(&cfg)?,
     }
     Ok(())
 }
@@ -230,6 +234,13 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
         cfg.model.default_provider, cfg.model.default_model
     );
     println!("  db: {}", rawmate_config::resolve_db_path(cfg).display());
+    let installation = open_memory(cfg)?
+        .kv_get("installation_id")?
+        .and_then(|v| v.as_str().map(str::to_string));
+    println!(
+        "  installation: {}",
+        installation.unwrap_or_else(|| "not set (run `rawmate install`)".to_string())
+    );
 
     let mut ok = true;
     for (name, p) in &cfg.providers {
@@ -443,7 +454,12 @@ async fn cmd_run(
     };
 
     let directory = load_directory_index(cfg)?;
-    let tools = default_tools(None, directory, cfg.network.http_allow_hosts.clone());
+    let installation_id = ensure_installation(cfg)?;
+    let tools = default_tools(
+        Some(installation_id),
+        directory,
+        cfg.network.http_allow_hosts.clone(),
+    );
     let runtime = AgentRuntime::new(memory, cfg.clone(), tools, events, approvals);
 
     let mut history = Vec::new();
@@ -522,6 +538,30 @@ fn cmd_events(cfg: &Config, limit: usize, pending: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_install(cfg: &Config) -> Result<()> {
+    let id = ensure_installation(cfg)?;
+    println!("installation: {id}");
+    println!(
+        "sync: {}",
+        if sync_from_config(cfg).is_online() {
+            "online"
+        } else {
+            "offline (events stay local)"
+        }
+    );
+    Ok(())
+}
+
+fn ensure_installation(cfg: &Config) -> Result<String> {
+    let memory = open_memory(cfg)?;
+    if let Some(Value::String(id)) = memory.kv_get("installation_id")? {
+        return Ok(id);
+    }
+    let id = Uuid::new_v4().to_string();
+    memory.kv_set("installation_id", &json!(id))?;
+    Ok(id)
+}
+
 async fn cmd_sync(cfg: &Config) -> Result<()> {
     let memory = open_memory(cfg)?;
     let events: Arc<dyn EventSink> = Arc::new(MemoryEventSink::new(memory.clone()));
@@ -532,7 +572,8 @@ async fn cmd_sync(cfg: &Config) -> Result<()> {
         println!("Offline mode — no api_base_url/token configured. Events stay local.");
         return Ok(());
     }
-    let n = runtime.sync_events(&sync).await?;
+    let installation_id = ensure_installation(cfg)?;
+    let n = runtime.sync_events(&sync, Some(&installation_id)).await?;
     println!("Synced {n} events.");
     Ok(())
 }

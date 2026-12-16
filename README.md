@@ -69,6 +69,24 @@ not configured" error instead of returning empty results. Searches are
 deterministic and read only the snapshot — no companies, prices, or contacts
 are invented.
 
+## Installation and sync
+
+Each install gets a local identity (`rawmate install`; also created
+automatically by `run`/`sync`):
+
+```sh
+rawmate install          # prints the installation id
+rawmate doctor           # shows it alongside provider/directory status
+rawmate sync             # posts queued events to [network] api_base_url
+```
+
+`sync` sends `POST {api_base_url}/api/v1/events` with the bearer token named
+by `network.token_env` (normally `RAWMATE_TOKEN`). Events are marked delivered
+only after a 2xx response; a failure leaves them queued and retried on the next
+sync. Every event carries the installation id so the server can dedupe and
+attribute it. Without `api_base_url`/`token_env`, sync is offline and nothing
+leaves the machine.
+
 ## Repository layout
 
 ```

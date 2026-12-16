@@ -431,31 +431,40 @@ impl AgentRuntime {
     }
 
     /// Sync pending events through the configured EventSync (no-op offline).
-    pub async fn sync_events(&self, sync: &Arc<dyn rawmate_events::EventSync>) -> Result<usize> {
+    pub async fn sync_events(
+        &self,
+        sync: &Arc<dyn rawmate_events::EventSync>,
+        installation_id: Option<&str>,
+    ) -> Result<usize> {
         let pending = self.memory.unsynced_events(200)?;
         if pending.is_empty() || !sync.is_online() {
             return Ok(0);
         }
         // Reconstruct envelopes from stored rows for the wire format.
+        // Missing optional fields would silently drop events, so collect and
+        // propagate instead of filtering.
         let envelopes: Vec<EventEnvelope> = pending
             .iter()
-            .filter_map(|e| {
+            .map(|e| {
                 serde_json::from_value::<EventEnvelope>(serde_json::json!({
                     "schema_version": rawmate_agent_protocol::EVENT_SCHEMA_VERSION,
                     "event_id": e.event_id,
                     "idempotency_key": e.idempotency_key,
                     "agent_id": e.agent_id,
+                    "agent_version": None::<String>,
                     "event_type": e.event_type,
                     "entity": {"type": e.entity_type, "id": e.entity_id},
+                    "occurred_at": e.created_at,
                     "observed_at": e.created_at,
                     "payload": e.payload,
                     "provenance": e.provenance,
                     "visibility": e.visibility,
                     "license_scope": e.license_scope,
+                    "installation_id": installation_id,
                 }))
-                .ok()
+                .map_err(|err| anyhow::anyhow!("reconstruct event {}: {err}", e.event_id))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         match sync.push(&envelopes).await {
             Ok(report) => {
                 let ids: Vec<String> = pending.iter().map(|e| e.event_id.clone()).collect();

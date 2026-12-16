@@ -104,7 +104,7 @@ Status: in progress.
 - `docs/AUTHORING_AGENTS.md`: built-in tool list + directory tool contract.
 - `rawmate.toml.example`: `[directory] snapshot_path` documentation.
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` (32 at that point; 36 now), and release build all clean.
+  `cargo test --workspace` (32 at that point; 43 now), and release build all clean.
 - CLI smoke: `doctor` reports `directory: OK (30418 companies, ...)`;
   `agents` lists both discovery agents with the new tools; a mock-provider run
   of the buyer agent completes.
@@ -139,3 +139,22 @@ Status: in progress.
   `limit`; the CLI exposes `--offset` and `--company-type`.
 - Tests: library pagination + type filter, tool offset/type behavior (including
   an offset past the page), and CLI smoke on the real snapshot.
+
+### Item 9 — installation identity + sync stamping (complete)
+
+- `rawmate install` creates/prints a stable installation id (stored in kv);
+  `run`/`sync` auto-create it and pass it to tools so `emit_event` records it.
+- `doctor` shows the installation id read-only.
+- `sync` now passes the installation id into the runtime, which stamps every
+  envelope before upload; a runtime test asserts the id reaches the sync impl
+  and events are marked delivered only on a successful push (offline stays
+  queued).
+- Fixed a silent data-loss bug: reconstruction omitted `agent_version` and
+  `occurred_at`, so `filter_map` dropped every queued event. Reconstruction now
+  supplies both and propagates errors instead of dropping rows.
+- HttpSync tested against a local mock server: bearer token, POST path/body,
+  and 401 rejection. Events crate: 6 tests; runtime: 3; workspace gate clean
+  (43 tests).
+
+Limitation: `agent_version` is not persisted locally (sent as null on sync);
+token issuance/scopes and server-side enforcement remain Phase 2b.

@@ -1,9 +1,9 @@
 //! Event sync: local queue → official RawMate network.
 //!
-//! Phase 1 ships `NullSync` (events stay local). Phase 3 adds `HttpSync`
-//! posting batches to `POST {api_base}/api/v1/events` with the install token.
-//! The trait boundary is the contract — local agents never know which impl
-//! they're using.
+//! Phase 1 ships `NullSync` (events stay local). `HttpSync` posts batches to
+//! `POST {api_base}/api/v1/events` with the install token; server-side
+//! validation and token issuance are Phase 2b. The trait boundary is the
+//! contract — local agents never know which impl they're using.
 
 use async_trait::async_trait;
 use rawmate_agent_protocol::EventEnvelope;
@@ -126,6 +126,10 @@ pub fn sync_from_config(cfg: &rawmate_config::Config) -> Arc<dyn EventSync> {
 mod tests {
     use super::*;
     use rawmate_agent_protocol::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
 
     fn env() -> EventEnvelope {
         EventEnvelope::new(
@@ -154,5 +158,100 @@ mod tests {
             s.push(&[env()]).await,
             Err(SyncError::NotConfigured)
         ));
+    }
+
+    struct MockServer {
+        addr: SocketAddr,
+        captured: Arc<Mutex<Vec<String>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(status: u16, response_body: &str) -> Self {
+            let response_body = response_body.to_string();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let cap = captured.clone();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let content_length = head
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("content-length:"))
+                    .and_then(|l| {
+                        l.split_once(':')
+                            .map(|(_, v)| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut req_body = buf[head_end + 4..].to_vec();
+                while req_body.len() < content_length {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_body.extend_from_slice(&tmp[..n]);
+                }
+                *cap.lock().unwrap() = vec![head, String::from_utf8_lossy(&req_body).to_string()];
+                let reason = if status == 401 { "Unauthorized" } else { "OK" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            });
+            Self {
+                addr,
+                captured,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_sync_posts_bearer_token_and_reports_accepted() {
+        let server = MockServer::start(200, r#"{"accepted":1,"duplicates":0,"rejected":0}"#);
+        let mut e = env();
+        e.installation_id = Some("install-1".into());
+        let sync = HttpSync::new(format!("http://{}", server.addr), "test-token");
+
+        let report = sync.push(&[e]).await.unwrap();
+        assert_eq!(report.accepted, 1);
+
+        let captured = server.captured.lock().unwrap();
+        assert!(captured[0].contains("POST /api/v1/events"));
+        assert!(captured[0]
+            .to_lowercase()
+            .contains("authorization: bearer test-token"));
+        assert!(captured[1].contains("\"event_id\""));
+        assert!(captured[1].contains("install-1"));
+    }
+
+    #[tokio::test]
+    async fn http_sync_rejects_401_without_accepting() {
+        let server = MockServer::start(401, r#"{"error":"unauthorized"}"#);
+        let sync = HttpSync::new(format!("http://{}", server.addr), "bad-token");
+
+        let err = sync.push(&[env()]).await.unwrap_err();
+        assert!(matches!(err, SyncError::Rejected(msg) if msg.contains("401")));
     }
 }
