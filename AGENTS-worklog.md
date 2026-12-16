@@ -61,7 +61,8 @@ prices, or contacts.
   `rawmate-network` is the ingest server) and the matching `AUTHORING_AGENTS.md`
   field notes.
 - Security fix: the Google adapter now sends the API key in the
-  `x-goog-api-key` header instead of the query string.
+  `x-goog-api-key` header instead of the query string, with a regression test
+  that asserts the key never appears in the request URL.
 
 ### 2026-12-16 — Phase 6 slice: real directory tools + discovery agents
 

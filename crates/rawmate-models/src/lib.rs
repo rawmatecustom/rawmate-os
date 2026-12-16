@@ -1181,4 +1181,64 @@ mod tests {
         let c = Capabilities::default();
         assert!(!c.tool_calling);
     }
+
+    #[tokio::test]
+    async fn google_uses_header_not_query_key() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap = captured.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            *cap.lock().unwrap() = String::from_utf8_lossy(&buf).to_string();
+            let body = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let provider = build_provider(ProviderConfig {
+            name: "google".into(),
+            kind: "google".into(),
+            base_url: Some(format!("http://{addr}")),
+            api_key: Some("test-key-123".into()),
+            model: "gemini-2.0-flash".into(),
+            timeout: Duration::from_secs(5),
+            max_retries: 0,
+        })
+        .unwrap();
+
+        let res = provider
+            .chat(&[ChatMessage::user("hi")], &[])
+            .await
+            .unwrap();
+        assert_eq!(res.content, "ok");
+
+        let head = captured.lock().unwrap().clone();
+        let request_line = head.lines().next().unwrap_or("");
+        assert!(
+            !request_line.contains("test-key-123") && !request_line.contains("?key="),
+            "API key leaked into request URL: {request_line}"
+        );
+        assert!(
+            head.to_lowercase().contains("x-goog-api-key: test-key-123"),
+            "expected x-goog-api-key header, got: {head}"
+        );
+        handle.join().unwrap();
+    }
 }
