@@ -49,11 +49,11 @@ version:
 | `side` | yes | `buyer` \| `supplier` \| `shared` |
 | `system_prompt` | no | inline prompt text |
 | `system_prompt_file` | no | path relative to the manifest dir; takes precedence over `system_prompt` |
-| `model` | no | `{ "provider": "<name>", "model": "<id>" }`; falls back to config default provider |
+| `model` | no | `{ "provider": "<name>", "model": "<id>" }`; the model id overrides the provider default, and the provider falls back to config default when omitted |
 | `tools` | no | allowlist of tool names; empty = all registered tools |
-| `permissions` | no | API scopes needed for network sync (declarative in Phase 1) |
-| `events_emitted` | no | event types the agent may emit (declarative in Phase 1) |
-| `approvals` | no | action names that need human approval (declarative in Phase 1) |
+| `permissions` | no | API scopes needed for network sync (informational; not enforced locally) |
+| `events_emitted` | no | event types the agent may emit; runtime-enforced per run (empty = all) |
+| `approvals` | no | action names that need human approval (informational; agent must call `request_approval`) |
 | `inputs` / `outputs` | no | free-form JSON-schema-ish descriptors |
 | `description`, `developer`, `license` | no | metadata |
 

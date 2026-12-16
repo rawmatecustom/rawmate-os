@@ -20,6 +20,12 @@ docker compose exec runtime rawmate run examples/hello-buyer
 …and get a structured agent run persisted locally — with **zero** RawMate
 account, zero central connectivity, zero RawMate-paid inference.
 
+> **As-built deviations (2026-12-16):** this plan predates the Phase 6 slice.
+> The workspace uses rusqlite (not sqlx), stores step logs as JSON in `runs`
+> (no `run_steps` table), implements `HttpSync` (not a stub), ships the
+> directory tools, and `rawmate init` writes only `rawmate.toml` (no example
+> agent). Treat this file as the original Phase-1 plan, not the current layout.
+
 ## 2. Repository layout (new repo)
 
 ```

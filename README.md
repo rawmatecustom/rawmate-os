@@ -12,8 +12,9 @@ inference and never sees your keys.
 ## Status
 
 Early build (Phase 1): local runtime, BYOK model adapters, agent manifests,
-tools, local event queue. Directory/enrichment tools and official-network sync
-land in later phases — see `docs/` for the architecture audit.
+tools, local event queue. Offline directory tools (30,418-company snapshot) and
+a local reference ingest server with scoped-token sync are implemented;
+sync to the official platform still awaits the pending Supabase migrations.
 
 ## Quickstart
 
@@ -90,7 +91,7 @@ leaves the machine.
 ### Reference ingest server (Phase 2b, local)
 
 ```sh
-rawmate server --port 8797
+rawmate server --port 8787
 # in another shell:
 export RAWMATE_ADMIN_TOKEN=...
 rawmate token --scopes events:write

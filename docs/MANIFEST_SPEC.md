@@ -37,11 +37,11 @@ default when absent.
 | `side` | string | yes | — | `"buyer"` \| `"supplier"` \| `"shared"`. Which side of the market the agent represents. |
 | `system_prompt` | string \| null | no | `null` | Inline system prompt text. |
 | `system_prompt_file` | string \| null | no | `null` | Prompt file path **relative to the manifest's directory**. When set, the runtime reads the file; it takes precedence over `system_prompt` (`load_manifest_file` in `rawmate-runtime`). |
-| `model` | object \| null | no | `null` | `{ "provider": string, "model": string? }`. `provider` names a `[providers.<name>]` block in `rawmate.toml`; `model` optionally overrides the model id (Phase 1 note: the provider's configured model is used — the override is accepted but not yet applied per-request). When `model` is absent, `model.default_provider` from config is used. |
+| `model` | object \| null | no | `null` | `{ "provider": string, "model": string? }`. `provider` names a `[providers.<name>]` block in `rawmate.toml`; `model` optionally overrides the model id and the runtime applies it when building the provider (`AgentRuntime::model_for`). When `model` is absent, `model.default_provider` from config is used. |
 | `tools` | string[] | no | `[]` | Tool-name allowlist resolved against the runtime registry. **Empty = all registered tools.** Calls to undeclared tools are rejected (`tool_not_declared`); unknown names are never exposed to the model. |
 | `permissions` | string[] | no | `[]` | API scopes the agent needs when connected to the RawMate central network. Declarative in Phase 1. |
-| `events_emitted` | string[] | no | `[]` | Event types the agent is allowed to emit. Declarative in Phase 1 — actual emission is gated by `EventEnvelope::validate`, not this list. |
-| `approvals` | string[] | no | `[]` | Action names requiring human approval (e.g. `send_message`, `spend_money`). Declarative in Phase 1 — enforcement is by tools calling `request_approval`. |
+| `events_emitted` | string[] | no | `[]` | Event types the agent is allowed to emit. Runtime-enforced per run: `ManifestEventSink` rejects any other type; empty means unrestricted (same convention as `tools`). |
+| `approvals` | string[] | no | `[]` | Action names requiring human approval (e.g. `send_message`, `spend_money`). Manifest entries are informational — the runtime does not auto-gate by name; agents must call the `request_approval` tool before the consequential action. |
 | `inputs` | object | no | `{}` | `BTreeMap<String, Value>` — free-form descriptors of expected inputs (convention: `{ "<name>": { "type": ..., "description": ... } }`). Not schema-validated. |
 | `outputs` | object | no | `{}` | Same shape as `inputs`, for declared outputs. Not schema-validated. |
 

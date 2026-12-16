@@ -41,12 +41,12 @@ crates/
   rawmate-agent-sdk      # Agent/Tool/ApprovalGate/EventSink traits + RunContext
   rawmate-runtime        # tool loop (bounded rounds → forced synthesis), tools + events_emitted
                          # allowlists, run timeout, approval gates, run persistence
-  rawmate-memory         # local SQLite: runs, steps, events queue (idempotency-keyed)
-  rawmate-events         # envelope validation + HttpSync client (POST /api/v1/events) + NullSync
-  rawmate-tools          # echo, uuid, emit_event, request_approval, http_get (allowlisted),
-                         # directory_search, company_profile (local snapshot)
-  rawmate-directory      # local directory snapshot index + `rawmate directory` search/profile
-  rawmate-network        # installation identity + sync stamping types
+  rawmate-memory         # local SQLite: runs (with step logs), events queue, KV
+    rawmate-events         # envelope validation + HttpSync client (POST /api/v1/events) + NullSync
+    rawmate-tools          # echo, uuid, emit_event, request_approval, http_get (allowlisted),
+                           # directory_search, company_profile (local snapshot)
+    rawmate-directory      # local directory snapshot index + `rawmate directory` search/profile
+    rawmate-network        # reference ingest server (axum): scoped rmt_ tokens, ingest + dedupe
 agents/examples/         # hello-buyer, buyer-discovery, supplier-discovery manifests + prompts
 docs/                    # Phase-0 audit + specs (see below)
 ```
@@ -74,7 +74,8 @@ cargo fmt --all -- --check             # MUST be clean
 ```
 
 Zero-key demo: `[providers.mock] kind="mock"` + `default_provider="mock"`;
-prompt containing `[tool]` triggers one echo tool call.
+prompt containing `[tool]` triggers one echo tool call. Use a manifest that
+does not pin a provider (`hello-buyer` pins `openai-compatible`, so it needs a key).
 
 ## Docs map
 
@@ -92,17 +93,20 @@ prompt containing `[tool]` triggers one echo tool call.
 ## Server contract (production repo: ../procurement-cursor)
 
 - `POST {api_base_url}/api/v1/events` — `{events:[...]}` → `{accepted,duplicates,rejected}`;
-  Bearer token needs `events:write` scope; max 100/batch; dedupe on `idempotency_key`.
+  Bearer token needs `events:write` scope; the client sends its whole pending
+  set (runtime caps at 200) and the server has no batch cap; dedupe on
+  `idempotency_key` per installation.
 - `GET /api/v1/companies[/{slug}]` — directory search (scope `directory:read`).
 - `GET /api/v1/me`, `POST/GET/DELETE /api/installations` — in progress (Phase 3).
-- Migrations pending application: `20261214_agent_infrastructure.sql`,
-  `20261216_network_events.sql`, `20261216_installations.sql`.
+- Migrations pending application: `20261214_agent_infrastructure.sql` and
+  `20261216_network_events.sql`. There is no `20261216_installations.sql` yet;
+  installations/heartbeats are still unbuilt.
 
 ## Known gaps / honest limitations (don't claim otherwise)
 
 - `permissions` and `approvals` manifest fields are declarative only;
   `tools` and `events_emitted` are runtime-enforced; run timeout is enforced
-  via `runtime.run_timeout_secs`.
+  via `runtime.run_timeout_secs` (0 disables; default 300).
 - Directory tools read a LOCAL snapshot (`[directory] snapshot_path` or
   `RAWMATE_DIRECTORY_SNAPSHOT`) — they never hit the network; the live
   `/api/v1/companies` API is not yet wired as agent tools.

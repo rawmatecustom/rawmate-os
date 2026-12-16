@@ -46,7 +46,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a starter config + example agent in the current directory
+    /// Create a starter config in the current directory
     Init,
     /// Check config, providers, keys, and local storage
     Doctor,
@@ -276,7 +276,7 @@ db_path = "rawmate.db"
     std::fs::write("rawmate.toml", config)?;
     println!("Created rawmate.toml — add your provider key env vars, then run:");
     println!("  rawmate doctor");
-    println!("  rawmate run --agent examples/hello-buyer/agent.json \"hello\"");
+    println!("  rawmate run --agent agents/examples/hello-buyer/agent.json \"hello\"");
     Ok(())
 }
 

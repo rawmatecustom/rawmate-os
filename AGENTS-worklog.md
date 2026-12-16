@@ -45,6 +45,24 @@ prices, or contacts.
 
 ## Work log
 
+### 2026-12-16 — docs xcheck (AGENTS.md vs code)
+
+- Verified against the tree: fmt clean, clippy clean (`-D warnings`), 49 tests pass,
+  release/debug build clean; zero-key mock demo (`[tool]` → one echo) and the
+  30,418-company directory smoke both work.
+- Corrected docs: `MANIFEST_SPEC.md` (model override is applied; `events_emitted`
+  is runtime-enforced via `ManifestEventSink`; `approvals` are informational),
+  `README.md` (status now reflects directory tools + local sync stub; server port
+  8787, not 8797), and the `init` output path (`agents/examples/hello-buyer/...`).
+- Corrected in `AGENTS.md`: zero-key demo caveat (manifest must not pin a provider),
+  no 100/batch cap (client sends up to 200 pending), no `20261216_installations.sql`
+  yet, and `run_timeout_secs = 0` disables the timeout.
+- Applied the remaining layout corrections (`rawmate-memory` runs/step logs;
+  `rawmate-network` is the ingest server) and the matching `AUTHORING_AGENTS.md`
+  field notes.
+- Security fix: the Google adapter now sends the API key in the
+  `x-goog-api-key` header instead of the query string.
+
 ### 2026-12-16 — Phase 6 slice: real directory tools + discovery agents
 
 Status: in progress.
