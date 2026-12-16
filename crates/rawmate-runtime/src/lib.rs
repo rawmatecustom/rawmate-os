@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -130,10 +131,33 @@ impl ApprovalGate for DenyAllApprovals {
     }
 }
 
+/// Per-run event sink that enforces the manifest's `events_emitted`
+/// allowlist. An empty list means unrestricted (same convention as
+/// `tools`). Rejected emits surface to the calling tool as an error.
+pub struct ManifestEventSink {
+    inner: Arc<dyn EventSink>,
+    allowed: Vec<String>,
+}
+
+#[async_trait]
+impl EventSink for ManifestEventSink {
+    async fn emit(&self, event: EventEnvelope) -> Result<(), String> {
+        if !self.allowed.is_empty() && !self.allowed.iter().any(|t| t == &event.event_type) {
+            return Err(format!(
+                "event_type '{}' not declared in manifest events_emitted",
+                event.event_type
+            ));
+        }
+        self.inner.emit(event).await
+    }
+}
+
 /// A prompt-agent: manifest + system prompt run through the shared tool loop.
 pub struct PromptAgent {
     pub manifest: AgentManifest,
     pub system_prompt: String,
+    /// Whole-run timeout; None = unbounded.
+    pub run_timeout: Option<Duration>,
 }
 
 #[async_trait]
@@ -147,7 +171,14 @@ impl Agent for PromptAgent {
         input: Value,
         ctx: &RunContext,
     ) -> Result<Value, rawmate_agent_sdk::AgentError> {
-        run_prompt_agent(&self.manifest, &self.system_prompt, input, ctx).await
+        run_prompt_agent(
+            &self.manifest,
+            &self.system_prompt,
+            input,
+            ctx,
+            self.run_timeout,
+        )
+        .await
     }
 }
 
@@ -163,11 +194,13 @@ pub struct RunOutput {
 
 /// The core tool loop shared by prompt agents. Max rounds, forced synthesis,
 /// per-tool error capture — mirrors the hosted runner's semantics.
+/// `run_timeout` bounds the whole loop; on elapse the run is marked failed.
 pub async fn run_prompt_agent(
     manifest: &AgentManifest,
     system_prompt: &str,
     input: Value,
     ctx: &RunContext,
+    run_timeout: Option<Duration>,
 ) -> Result<Value, rawmate_agent_sdk::AgentError> {
     // Capability honesty (spec Part 7): never silently degrade tool-calling
     // to plain text — refuse before creating a run record.
@@ -196,6 +229,16 @@ pub async fn run_prompt_agent(
     let mut messages = vec![ChatMessage::system(system_prompt)];
     messages.extend(ctx.history.iter().cloned());
     messages.push(ChatMessage::user(user_text));
+
+    // Enforce the manifest's events_emitted allowlist for this run.
+    let events: Arc<dyn EventSink> = if manifest.events_emitted.is_empty() {
+        ctx.events.clone()
+    } else {
+        Arc::new(ManifestEventSink {
+            inner: ctx.events.clone(),
+            allowed: manifest.events_emitted.clone(),
+        })
+    };
 
     let max_rounds = 6usize;
     let mut steps: Vec<Value> = Vec::new();
@@ -242,7 +285,7 @@ pub async fn run_prompt_agent(
                             let tctx = ToolContext {
                                 agent_id: manifest.id.clone(),
                                 agent_version: manifest.version.clone(),
-                                events: ctx.events.clone(),
+                                events: events.clone(),
                                 approvals: ctx.approvals.clone(),
                                 http: reqwest_client(),
                             };
@@ -280,8 +323,18 @@ pub async fn run_prompt_agent(
             answer = "I could not produce an answer for that request.".into();
         }
         Ok::<(), rawmate_agent_sdk::AgentError>(())
-    }
-    .await;
+    };
+
+    let result = match run_timeout {
+        Some(limit) => match tokio::time::timeout(limit, result).await {
+            Ok(r) => r,
+            Err(_) => Err(rawmate_agent_sdk::AgentError::Failed(format!(
+                "run timed out after {}s",
+                limit.as_secs()
+            ))),
+        },
+        None => result.await,
+    };
 
     match result {
         Ok(()) => {
@@ -414,9 +467,11 @@ impl AgentRuntime {
     ) -> Result<Value> {
         let model = self.model_for(&manifest).await?;
         let tools = self.tools_for(&manifest);
+        let timeout_secs = self.config.runtime.run_timeout_secs;
         let agent = PromptAgent {
             manifest: manifest.clone(),
             system_prompt,
+            run_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
         };
         let ctx = RunContext {
             model,

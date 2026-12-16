@@ -132,7 +132,16 @@ impl Tool for EmitTool {
 // ---------- Helpers ----------
 
 fn manifest(tools: &[&str]) -> AgentManifest {
+    manifest_full(tools, &[])
+}
+
+fn manifest_full(tools: &[&str], events_emitted: &[&str]) -> AgentManifest {
     let tools_json = tools
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let events_json = events_emitted
         .iter()
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
@@ -146,7 +155,8 @@ fn manifest(tools: &[&str]) -> AgentManifest {
             "side": "buyer",
             "system_prompt": "You are a test agent.",
             "model": {{"provider": "fake"}},
-            "tools": [{tools_json}]
+            "tools": [{tools_json}],
+            "events_emitted": [{events_json}]
         }}"#
     ))
     .unwrap()
@@ -327,4 +337,159 @@ async fn history_is_passed_to_model() {
     assert_eq!(seen[0].role, ChatRole::System);
     assert!(seen.iter().any(|m| m.content == "earlier question"));
     assert!(seen.iter().any(|m| m.content == "now this"));
+}
+
+#[tokio::test]
+async fn events_emitted_allowlist_is_enforced() {
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let model = Arc::new(Scripted::new(vec![
+        scripted_result(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "emit_test".into(),
+                arguments: r#"{"note":"blocked"}"#.into(),
+            }],
+        ),
+        scripted_result("could not emit", vec![]),
+    ]));
+
+    let events: Arc<dyn rawmate_agent_sdk::EventSink> =
+        Arc::new(MemoryEventSink::new(memory.clone()));
+    let runtime = AgentRuntime::new(
+        memory.clone(),
+        rawmate_config::Config::default(),
+        vec![Arc::new(EmitTool)],
+        events,
+        Arc::new(DenyAllApprovals),
+    );
+    runtime
+        .models
+        .lock()
+        .await
+        .insert("fake".into(), model.clone());
+
+    // Manifest declares only "allowed.type"; EmitTool emits "test.emitted".
+    let out = runtime
+        .run_prompt(
+            manifest_full(&["emit_test"], &["allowed.type"]),
+            "sys".into(),
+            json!({"message": "emit"}),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let steps = out["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["ok"], false);
+    assert!(steps[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("events_emitted"));
+    assert!(memory.unsynced_events(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn events_emitted_declared_type_lands() {
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let model = Arc::new(Scripted::new(vec![
+        scripted_result(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "emit_test".into(),
+                arguments: r#"{"note":"ok"}"#.into(),
+            }],
+        ),
+        scripted_result("emitted", vec![]),
+    ]));
+
+    let events: Arc<dyn rawmate_agent_sdk::EventSink> =
+        Arc::new(MemoryEventSink::new(memory.clone()));
+    let runtime = AgentRuntime::new(
+        memory.clone(),
+        rawmate_config::Config::default(),
+        vec![Arc::new(EmitTool)],
+        events,
+        Arc::new(DenyAllApprovals),
+    );
+    runtime
+        .models
+        .lock()
+        .await
+        .insert("fake".into(), model.clone());
+
+    runtime
+        .run_prompt(
+            manifest_full(&["emit_test"], &["test.emitted"]),
+            "sys".into(),
+            json!({"message": "emit"}),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let events = memory.unsynced_events(10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "test.emitted");
+}
+
+#[tokio::test]
+async fn run_timeout_marks_run_failed() {
+    struct Sleepy;
+    #[async_trait]
+    impl ModelProvider for Sleepy {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "sleepy-1"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> ModelResult<ChatResult> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(scripted_result("too late", vec![]))
+        }
+    }
+
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let sleepy = Arc::new(Sleepy);
+    let events: Arc<dyn rawmate_agent_sdk::EventSink> =
+        Arc::new(MemoryEventSink::new(memory.clone()));
+    let mut cfg = rawmate_config::Config::default();
+    cfg.runtime.run_timeout_secs = 1;
+    let runtime = AgentRuntime::new(
+        memory.clone(),
+        cfg,
+        vec![],
+        events,
+        Arc::new(DenyAllApprovals),
+    );
+    runtime
+        .models
+        .lock()
+        .await
+        .insert("fake".into(), sleepy.clone());
+
+    let result = runtime
+        .run_prompt(
+            manifest(&[]),
+            "sys".into(),
+            json!({"message": "hang"}),
+            vec![],
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+
+    let runs = memory.list_runs(5).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].error.as_deref().unwrap().contains("timed out"));
 }
