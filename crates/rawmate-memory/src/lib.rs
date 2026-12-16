@@ -255,12 +255,17 @@ impl Memory {
     }
 
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id FROM runs ORDER BY created_at DESC LIMIT ?1")?;
-        let ids: Vec<String> = stmt
-            .query_map(params![limit as i64], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
+        // Collect ids under the lock, then release it before per-row reads:
+        // holding the connection mutex while calling get_run() (which takes
+        // the same non-reentrant mutex) would deadlock.
+        let ids = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM runs ORDER BY created_at DESC LIMIT ?1")?;
+            let ids: Vec<String> = stmt
+                .query_map(params![limit as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        };
         let mut out = Vec::new();
         for id in ids {
             if let Some(r) = self.get_run(&id)? {
@@ -421,6 +426,39 @@ mod tests {
         assert_eq!(run.status, "completed");
         assert_eq!(run.tokens_in, Some(10));
         assert_eq!(run.output.unwrap()["answer"], "hello");
+    }
+
+    #[test]
+    fn list_runs_after_lifecycle_does_not_deadlock() {
+        let mem = Memory::in_memory().unwrap();
+        let id = mem
+            .create_run(
+                "agent-1",
+                Some("0.1.0"),
+                "chat",
+                &serde_json::json!({"message": "hi"}),
+            )
+            .unwrap();
+        mem.start_run(&id).unwrap();
+        mem.finish_run(
+            &id,
+            "completed",
+            Some(&serde_json::json!({"answer": "hello"})),
+            None,
+            &serde_json::json!([]),
+            Some(10),
+            Some(5),
+            Some("gpt-4o-mini"),
+            Some("openai"),
+        )
+        .unwrap();
+
+        // Regression: list_runs used to hold the connection mutex while
+        // calling get_run(), which re-locks it and hangs.
+        let runs = mem.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, id);
+        assert_eq!(runs[0].status, "completed");
     }
 
     #[test]
