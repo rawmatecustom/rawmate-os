@@ -142,6 +142,7 @@ approval. See `agents/examples/hello-buyer/agent.json`.
 
 ## Docs
 
+- [ROADMAP.md](ROADMAP.md) — phase status board; full plan in `docs/IMPLEMENTATION_ROADMAP.md`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — build/test/lint bar, crate layout, how to add providers, tools, agents
 - [SECURITY.md](SECURITY.md) — secrets handling, allowlists, approval gates, event validation, vulnerability reporting
 - [docs/AUTHORING_AGENTS.md](docs/AUTHORING_AGENTS.md) — agent-authoring guide with the hello-buyer walkthrough
