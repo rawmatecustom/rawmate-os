@@ -1114,6 +1114,7 @@ name = "rawmate-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "rawmate-agent-protocol",
  "rawmate-agent-sdk",
