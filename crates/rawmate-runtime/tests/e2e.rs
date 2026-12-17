@@ -222,11 +222,19 @@ async fn full_loop_tools_events_and_persistence() {
     assert_eq!(run.status, "completed");
     assert_eq!(run.tokens_in, Some(22));
 
-    // Event emitted through the sink landed in the local queue.
+    // Event emitted through the sink landed in the local queue, alongside the
+    // runtime lifecycle events (started/completed), which bypass the manifest
+    // allowlist by design.
     let events = memory.unsynced_events(10).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event_type, "test.emitted");
-    assert_eq!(events[0].visibility, "private");
+    assert_eq!(events.len(), 3);
+    let emitted: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "test.emitted")
+        .collect();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].visibility, "private");
+    assert!(events.iter().any(|e| e.event_type == "agent.run.started"));
+    assert!(events.iter().any(|e| e.event_type == "agent.run.completed"));
 }
 
 #[tokio::test]
@@ -272,8 +280,25 @@ async fn undeclared_tool_is_refused() {
     let steps = out["steps"].as_array().unwrap();
     assert_eq!(steps[0]["ok"], false);
     assert_eq!(steps[0]["error"], "tool_not_declared");
-    // Nothing reached the event queue.
-    assert!(memory.unsynced_events(10).unwrap().is_empty());
+    // The refused tool produced no event; runtime lifecycle events are allowed.
+    let events = memory.unsynced_events(10).unwrap();
+    let non_lifecycle: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e.event_type.as_str(),
+                "agent.run.started" | "agent.run.completed" | "agent.run.failed"
+            )
+        })
+        .collect();
+    assert!(
+        non_lifecycle.is_empty(),
+        "unexpected agent events: {:?}",
+        non_lifecycle
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
@@ -386,7 +411,26 @@ async fn events_emitted_allowlist_is_enforced() {
         .as_str()
         .unwrap()
         .contains("events_emitted"));
-    assert!(memory.unsynced_events(10).unwrap().is_empty());
+    // The disallowed tool event never lands; lifecycle events are allowed.
+    let events = memory.unsynced_events(10).unwrap();
+    let non_lifecycle: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e.event_type.as_str(),
+                "agent.run.started" | "agent.run.completed" | "agent.run.failed"
+            )
+        })
+        .collect();
+    assert!(
+        non_lifecycle.is_empty(),
+        "unexpected agent events: {:?}",
+        non_lifecycle
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(events.iter().all(|e| e.event_type != "test.emitted"));
 }
 
 #[tokio::test]
@@ -430,8 +474,10 @@ async fn events_emitted_declared_type_lands() {
         .unwrap();
 
     let events = memory.unsynced_events(10).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event_type, "test.emitted");
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().any(|e| e.event_type == "test.emitted"));
+    assert!(events.iter().any(|e| e.event_type == "agent.run.started"));
+    assert!(events.iter().any(|e| e.event_type == "agent.run.completed"));
 }
 
 #[tokio::test]

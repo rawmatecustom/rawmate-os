@@ -14,3 +14,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 rawmate-agent-protocol.workspace = true
+rawmate-config.workspace = true

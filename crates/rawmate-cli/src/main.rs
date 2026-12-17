@@ -19,8 +19,10 @@ use rawmate_runtime::{
 };
 use rawmate_tools::default_tools;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -50,6 +52,13 @@ enum Command {
     Init,
     /// Check config, providers, keys, and local storage
     Doctor,
+    /// Show local runtime statistics (runs, events, token usage)
+    Stats,
+    /// Inspect the effective layered configuration
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// List discovered agent manifests
     Agents {
         #[arg(long, default_value = "agents")]
@@ -67,6 +76,9 @@ enum Command {
     Runs {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Only runs with this status (e.g. completed, failed, running)
+        #[arg(long)]
+        status: Option<String>,
     },
     /// Show one run by id
     RunShow { id: String },
@@ -140,6 +152,12 @@ enum Command {
     Sync,
 }
 
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the effective merged config with all secret values redacted
+    Show,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -153,11 +171,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Init => cmd_init()?,
         Command::Doctor => cmd_doctor(&cfg).await?,
+        Command::Stats => cmd_stats(&cfg)?,
+        Command::Config { action } => match action {
+            ConfigAction::Show => cmd_config_show(&cfg, cli.config.as_deref())?,
+        },
         Command::Agents { dir } => cmd_agents(&dir)?,
         Command::Run { message, history } => {
             cmd_run(&cfg, cli.agent.as_deref(), &message, history, cli.yes).await?
         }
-        Command::Runs { limit } => cmd_runs(&cfg, limit)?,
+        Command::Runs { limit, status } => cmd_runs(&cfg, limit, status.as_deref())?,
         Command::RunShow { id } => cmd_run_show(&cfg, &id)?,
         Command::Events { limit, pending } => cmd_events(&cfg, limit, pending)?,
         Command::Directory {
@@ -328,14 +350,36 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
             ok = false;
         }
     }
-    println!(
-        "  network: {}",
-        if cfg.network.api_base_url.is_some() {
-            "configured"
-        } else {
-            "offline (no api_base_url)"
+    match &cfg.network.api_base_url {
+        Some(base) => {
+            println!("  network: configured ({})", base.trim_end_matches('/'));
+            // Cheap reachability probe — never fails doctor, short timeout.
+            let url = format!("{}/api/v1", base.trim_end_matches('/'));
+            match reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            {
+                Ok(client) => match client.get(&url).send().await {
+                    Ok(res) => {
+                        println!("  network reachability: reachable (HTTP {})", res.status())
+                    }
+                    Err(e) => println!("  network reachability: unreachable ({e})"),
+                },
+                Err(_) => println!("  network reachability: skipped (no HTTP client)"),
+            }
+            match &cfg.network.token_env {
+                Some(name) => {
+                    let set = std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false);
+                    println!(
+                        "  network token: env {name} {}",
+                        if set { "set" } else { "NOT set" }
+                    );
+                }
+                None => println!("  network token: no token_env configured"),
+            }
         }
-    );
+        None => println!("  network: offline (no api_base_url)"),
+    }
     match directory_snapshot_path(cfg) {
         None => {
             println!("  directory: not configured (directory_search/company_profile will error)")
@@ -537,10 +581,23 @@ async fn cmd_run(
     Ok(())
 }
 
-fn cmd_runs(cfg: &Config, limit: usize) -> Result<()> {
+fn cmd_runs(cfg: &Config, limit: usize, status: Option<&str>) -> Result<()> {
     let memory = open_memory(cfg)?;
-    let runs = memory.list_runs(limit)?;
+    // list_runs has no server-side status filter; when filtering, scan a
+    // wider recent window and apply the filter client-side.
+    let fetch = if status.is_some() {
+        limit.max(500)
+    } else {
+        limit
+    };
+    let runs = memory.list_runs(fetch)?;
+    let mut shown = 0usize;
     for r in runs {
+        if let Some(s) = status {
+            if r.status != s {
+                continue;
+            }
+        }
         let preview: String = r
             .input
             .get("message")
@@ -553,7 +610,174 @@ fn cmd_runs(cfg: &Config, limit: usize) -> Result<()> {
             "{}  {:<10} {:<10} {}  {}",
             r.id, r.status, r.agent_id, r.created_at, preview
         );
+        shown += 1;
+        if shown >= limit {
+            break;
+        }
     }
+    if shown == 0 {
+        match status {
+            Some(s) => println!("No runs with status '{s}'."),
+            None => println!("No runs recorded yet."),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_stats(cfg: &Config) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    // Local DB is expected to be small; aggregate in-process since the
+    // memory API exposes no SQL-level stats queries.
+    let runs = memory.list_runs(usize::MAX)?;
+    let pending = memory.unsynced_events(usize::MAX)?;
+
+    if runs.is_empty() && pending.is_empty() {
+        println!("No local data yet — run an agent or `rawmate emit` to create records.");
+        println!("  db: {}", rawmate_config::resolve_db_path(cfg).display());
+        return Ok(());
+    }
+
+    let mut by_status: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut tokens_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut with_tokens = 0usize;
+    for r in &runs {
+        *by_status.entry(r.status.as_str()).or_insert(0) += 1;
+        if let (Some(ti), Some(to)) = (r.tokens_in, r.tokens_out) {
+            tokens_in += ti;
+            tokens_out += to;
+            with_tokens += 1;
+        }
+    }
+
+    println!("RawMate stats");
+    println!("  db: {}", rawmate_config::resolve_db_path(cfg).display());
+    println!("  runs: {} total", runs.len());
+    for (status, n) in &by_status {
+        println!("    {status}: {n}");
+    }
+    if with_tokens > 0 {
+        println!("  tokens: in={tokens_in} out={tokens_out} (across {with_tokens} runs)");
+    } else {
+        println!("  tokens: none recorded");
+    }
+    println!("  events pending sync: {}", pending.len());
+    if let Some(oldest) = pending.first() {
+        let age = chrono::Utc::now() - oldest.created_at;
+        println!(
+            "  oldest pending event: {} ({})",
+            oldest.created_at,
+            fmt_duration(age)
+        );
+    }
+    Ok(())
+}
+
+/// Compact human-readable duration, e.g. "3d 4h", "12m", "45s".
+fn fmt_duration(d: chrono::Duration) -> String {
+    let secs = d.num_seconds().max(0);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn cmd_config_show(cfg: &Config, explicit_path: Option<&Path>) -> Result<()> {
+    // Determine which file (if any) supplied the config, mirroring
+    // rawmate_config::load()'s first-existing-candidate behaviour.
+    let source = if let Some(p) = explicit_path {
+        Some(p.display().to_string())
+    } else {
+        rawmate_config::config_candidates()
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| p.display().to_string())
+    };
+    match &source {
+        Some(s) => println!("# source: {s}"),
+        None => println!("# source: no config file (defaults + RAWMATE_* env overlay)"),
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "model.default_provider = {:?}\n",
+        cfg.model.default_provider
+    ));
+    if let Some(m) = &cfg.model.default_model {
+        out.push_str(&format!("model.default_model = {m:?}\n"));
+    }
+    out.push_str(&format!("model.temperature = {}\n", cfg.model.temperature));
+    out.push_str(&format!("model.max_tokens = {}\n", cfg.model.max_tokens));
+
+    out.push_str(&format!(
+        "runtime.max_tool_rounds = {}\n",
+        cfg.runtime.max_tool_rounds
+    ));
+    out.push_str(&format!(
+        "runtime.run_timeout_secs = {}\n",
+        cfg.runtime.run_timeout_secs
+    ));
+    out.push_str(&format!("runtime.db_path = {:?}\n", cfg.runtime.db_path));
+    out.push_str(&format!(
+        "directory.snapshot_path = {:?}\n",
+        cfg.directory.snapshot_path
+    ));
+
+    if let Some(u) = &cfg.network.api_base_url {
+        out.push_str(&format!("network.api_base_url = {u:?}\n"));
+    }
+    if let Some(e) = &cfg.network.token_env {
+        out.push_str(&format!("network.token_env = {e:?}\n"));
+    }
+    if let Some(e) = &cfg.network.admin_token_env {
+        out.push_str(&format!("network.admin_token_env = {e:?}\n"));
+    }
+    if let Some(u) = &cfg.network.snapshot_url {
+        out.push_str(&format!("network.snapshot_url = {u:?}\n"));
+    }
+    if !cfg.network.http_allow_hosts.is_empty() {
+        out.push_str(&format!(
+            "network.http_allow_hosts = {:?}\n",
+            cfg.network.http_allow_hosts
+        ));
+    }
+
+    let mut provider_names: Vec<_> = cfg.providers.keys().collect();
+    provider_names.sort();
+    for &name in &provider_names {
+        let p = &cfg.providers[name];
+        out.push_str(&format!("providers.{name}.kind = {:?}\n", p.kind));
+        if let Some(u) = &p.base_url {
+            out.push_str(&format!("providers.{name}.base_url = {u:?}\n"));
+        }
+        // key_env is a variable NAME, never the secret value.
+        if let Some(e) = &p.key_env {
+            out.push_str(&format!("providers.{name}.key_env = {e:?}\n"));
+        }
+        if let Some(m) = &p.default_model {
+            out.push_str(&format!("providers.{name}.default_model = {m:?}\n"));
+        }
+        out.push_str(&format!(
+            "providers.{name}.timeout_secs = {}\n",
+            p.timeout_secs
+        ));
+        out.push_str(&format!("providers.{name}.retries = {}\n", p.retries));
+    }
+    if provider_names.is_empty() {
+        out.push_str("# no [providers.*] configured\n");
+    }
+
+    // Defensive: run the merged output through the shared redactor so any
+    // secret-shaped value that slipped in is masked before printing.
+    print!("{}", rawmate_config::redact_secrets(&out));
     Ok(())
 }
 
@@ -674,6 +898,15 @@ async fn cmd_token_issue(
     Ok(())
 }
 
+/// Redact secret-shaped strings from serialized event fields before they are
+/// persisted. Shared by every CLI write path so callers can't bypass redaction.
+fn redact_event_json(payload_json: &str, provenance_json: &str) -> (String, String) {
+    (
+        rawmate_config::redact_secrets(payload_json),
+        rawmate_config::redact_secrets(provenance_json),
+    )
+}
+
 fn cmd_emit(
     cfg: &Config,
     event_type: String,
@@ -724,6 +957,9 @@ fn cmd_emit(
 
     let payload_json = serde_json::to_string(&event.payload)?;
     let provenance_json = serde_json::to_string(&event.provenance)?;
+    // Defense in depth: redact before the persistence layer sees them (memory
+    // redacts again, but the CLI must not rely on that alone).
+    let (payload_json, provenance_json) = redact_event_json(&payload_json, &provenance_json);
     if memory.insert_event(&event, &payload_json, &provenance_json)? {
         println!("queued: {} (installation {installation})", event.event_id);
     } else {
@@ -746,4 +982,72 @@ async fn cmd_sync(cfg: &Config) -> Result<()> {
     let n = runtime.sync_events(&sync, Some(&installation_id)).await?;
     println!("Synced {n} events.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "sk-abc123def456ghi789";
+
+    #[test]
+    fn redact_event_json_masks_payload_and_provenance() {
+        let payload = format!(r#"{{"api_key": "{SECRET}", "note": "hello"}}"#);
+        let prov = format!(r#"{{"source": "cli", "evidence_refs": ["{SECRET}"]}}"#);
+
+        let (payload_out, prov_out) = redact_event_json(&payload, &prov);
+
+        assert!(!payload_out.contains(SECRET), "{payload_out}");
+        assert!(!prov_out.contains(SECRET), "{prov_out}");
+        assert!(payload_out.contains("[REDACTED]"), "{payload_out}");
+        assert!(prov_out.contains("[REDACTED]"), "{prov_out}");
+        assert!(payload_out.contains("hello"), "{payload_out}");
+    }
+
+    #[test]
+    fn cmd_emit_stores_redacted_event() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-cli-emit-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("rawmate.db");
+        let cfg = Config {
+            runtime: rawmate_config::RuntimeConfig {
+                db_path: db.to_string_lossy().into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let secret = "sk-abc123def456ghi789";
+        let payload = format!(r#"{{"api_key": "{secret}", "note": "hello"}}"#);
+        cmd_emit(
+            &cfg,
+            "company.discovered".into(),
+            "company".into(),
+            "cli-redact.example".into(),
+            payload,
+            "private".into(),
+            "private".into(),
+        )
+        .unwrap();
+
+        let memory = Memory::open(&db).unwrap();
+        let stored = memory.unsynced_events(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        let stored_payload = stored[0].payload.to_string();
+        assert!(
+            !stored_payload.contains(secret),
+            "secret leaked into stored event: {stored_payload}"
+        );
+        assert!(stored_payload.contains("[REDACTED]"), "{stored_payload}");
+        assert!(stored_payload.contains("hello"), "{stored_payload}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

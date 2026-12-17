@@ -7,9 +7,11 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use rawmate_agent_protocol::{AgentManifest, EventEnvelope};
+use rawmate_agent_protocol::{
+    AgentManifest, EventEnvelope, Provenance, ProvenanceMethod, Visibility,
+};
 use rawmate_agent_sdk::{
-    tool_specs, Agent, ApprovalGate, EventSink, RunContext, Tool, ToolContext,
+    tool_specs, Agent, AgentError, ApprovalGate, EventSink, RunContext, Tool, ToolContext,
 };
 use rawmate_memory::Memory;
 use rawmate_models::{ChatMessage, ModelProvider};
@@ -17,8 +19,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
 
 /// Loads and validates agent manifests under `dir` (recursive; .json files).
@@ -88,7 +90,9 @@ impl EventSink for MemoryEventSink {
     async fn emit(&self, event: EventEnvelope) -> Result<(), String> {
         event.validate().map_err(|e| e.to_string())?;
         // Redact secret-shaped strings before anything is persisted (spec:
-        // keys must never land in events, runs, or logs).
+        // keys must never land in events, runs, or logs). The redacted copy is
+        // what gets pushed to `emitted` so downstream consumers never see the
+        // original secrets either.
         let payload = rawmate_config::redact_secrets(
             &serde_json::to_string(&event.payload).map_err(|e| e.to_string())?,
         );
@@ -98,8 +102,76 @@ impl EventSink for MemoryEventSink {
         self.memory
             .insert_event(&event, &payload, &prov)
             .map_err(|e| e.to_string())?;
-        self.emitted.lock().await.push(event);
+        let mut stored = event.clone();
+        stored.payload = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        stored.provenance = serde_json::from_str(&prov).map_err(|e| e.to_string())?;
+        self.emitted.lock().await.push(stored);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rawmate_agent_protocol::EventEnvelope;
+    use rawmate_memory::Memory;
+    use std::sync::Arc;
+
+    const SECRET: &str = "sk-abc123def456ghi789";
+
+    fn secret_event() -> EventEnvelope {
+        let e = EventEnvelope::new(
+            "agent-test",
+            None,
+            "company.discovered",
+            "company",
+            "redact.example",
+            serde_json::json!({"api_key": SECRET, "note": "hello"}),
+            Provenance {
+                source: "test".into(),
+                method: ProvenanceMethod::UserInput,
+                evidence_refs: vec![SECRET.into()],
+                confidence: None,
+                inferred: false,
+            },
+            Visibility::Private,
+        );
+        e.validate().unwrap();
+        e
+    }
+
+    #[tokio::test]
+    async fn memory_event_sink_pushes_redacted_copy() {
+        let memory = Arc::new(Memory::in_memory().unwrap());
+        let sink = MemoryEventSink::new(memory.clone());
+        let event = secret_event();
+
+        sink.emit(event.clone()).await.unwrap();
+
+        let emitted = sink.emitted.lock().await;
+        assert_eq!(emitted.len(), 1);
+        let payload = emitted[0].payload.to_string();
+        assert!(
+            !payload.contains(SECRET),
+            "secret leaked into emitted: {payload}"
+        );
+        assert!(payload.contains("[REDACTED]"), "{payload}");
+        assert!(payload.contains("hello"), "{payload}");
+        let prov = serde_json::to_string(&emitted[0].provenance).unwrap();
+        assert!(
+            !prov.contains(SECRET),
+            "secret leaked into provenance: {prov}"
+        );
+        assert!(prov.contains("[REDACTED]"), "{prov}");
+        assert!(prov.contains("test"), "provenance lost: {prov}");
+        assert_eq!(emitted[0].event_id, event.event_id);
+        drop(emitted);
+
+        // The DB row is redacted as well (memory inserts redacted copies).
+        let stored = memory.unsynced_events(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].payload.to_string().contains(SECRET));
+        assert!(!stored[0].provenance.to_string().contains(SECRET));
     }
 }
 
@@ -128,6 +200,117 @@ pub struct DenyAllApprovals;
 impl ApprovalGate for DenyAllApprovals {
     async fn request(&self, _action: &str, _detail: &str) -> bool {
         false
+    }
+}
+
+/// Cancellation handle for in-flight runs (runtime API; the CLI does not
+/// expose it yet). Cheap to clone; `cancel()` is idempotent and wakes every
+/// waiter. The run loop selects on `wait_cancelled()` between/within rounds.
+#[derive(Clone)]
+pub struct CancellationToken {
+    tx: watch::Sender<bool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx }
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once the token is cancelled (or the sender is dropped).
+    pub async fn wait_cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Runtime-enforced capability scopes from `manifest.permissions`.
+///
+/// Semantics (Phase 5): `permissions` lists capability scopes the agent may
+/// exercise. The runtime enforces them for tools with known privileged side
+/// effects — a tool whose name maps to scopes here is refused unless every
+/// required scope is declared. An empty `permissions` list grants no scoped
+/// capabilities (deny-by-default for mapped tools). Local built-ins
+/// (directory reads, echo/uuid, emit_event's local queue, request_approval)
+/// require no scope; `events_emitted` already gates what agents may emit.
+/// Custom tools are trusted local code and declare no runtime-enforced
+/// permission — review them before registering.
+pub fn required_permissions(tool_name: &str) -> &'static [&'static str] {
+    match tool_name {
+        // Network egress to arbitrary (allowlisted) hosts.
+        "http_get" => &["net:fetch"],
+        _ => &[],
+    }
+}
+
+/// First missing permission for `tool_name`, if any.
+fn missing_permission(manifest: &AgentManifest, tool_name: &str) -> Option<String> {
+    required_permissions(tool_name)
+        .iter()
+        .find(|p| !manifest.permissions.iter().any(|decl| decl == *p))
+        .map(|p| (*p).to_string())
+}
+
+/// Emits a runtime lifecycle event (`agent.run.*`) through the run's
+/// *unwrapped* sink. These are runtime telemetry, not agent-emitted events,
+/// so the manifest `events_emitted` allowlist does not apply. Sink failures
+/// are logged, never fatal to the run.
+async fn emit_run_event(
+    events: &Arc<dyn EventSink>,
+    event_type: &str,
+    manifest: &AgentManifest,
+    run_id: &str,
+    started: Instant,
+    error: Option<&str>,
+) {
+    let mut payload = json!({
+        "run_id": run_id,
+        "agent_id": manifest.id,
+        "agent_version": manifest.version,
+        "duration_ms": started.elapsed().as_millis() as u64,
+    });
+    if let Some(e) = error {
+        payload["error"] = json!(e);
+    }
+    let env = EventEnvelope::new(
+        manifest.id.clone(),
+        Some(manifest.version.clone()),
+        event_type,
+        "run",
+        run_id,
+        payload,
+        Provenance {
+            source: "rawmate-runtime".into(),
+            method: ProvenanceMethod::Other,
+            evidence_refs: vec![],
+            confidence: None,
+            inferred: false,
+        },
+        Visibility::Private,
+    );
+    if let Err(e) = events.emit(env).await {
+        warn!(event_type, error = %e, "run lifecycle event emit failed");
     }
 }
 
@@ -177,6 +360,7 @@ impl Agent for PromptAgent {
             input,
             ctx,
             self.run_timeout,
+            None,
         )
         .await
     }
@@ -195,13 +379,17 @@ pub struct RunOutput {
 /// The core tool loop shared by prompt agents. Max rounds, forced synthesis,
 /// per-tool error capture — mirrors the hosted runner's semantics.
 /// `run_timeout` bounds the whole loop; on elapse the run is marked failed.
+/// `cancel` aborts the loop at the next await point (between rounds or
+/// mid-call); a cancelled run is persisted `failed` with error "cancelled"
+/// (the runs schema has no cancelled status) and emits `agent.run.failed`.
 pub async fn run_prompt_agent(
     manifest: &AgentManifest,
     system_prompt: &str,
     input: Value,
     ctx: &RunContext,
     run_timeout: Option<Duration>,
-) -> Result<Value, rawmate_agent_sdk::AgentError> {
+    cancel: Option<&CancellationToken>,
+) -> Result<Value, AgentError> {
     // Capability honesty (spec Part 7): never silently degrade tool-calling
     // to plain text — refuse before creating a run record.
     let specs = tool_specs(&ctx.tools);
@@ -219,6 +407,16 @@ pub async fn run_prompt_agent(
     ctx.memory
         .start_run(&run_id)
         .map_err(|e| rawmate_agent_sdk::AgentError::Failed(format!("run start: {e}")))?;
+    let started = Instant::now();
+    emit_run_event(
+        &ctx.events,
+        "agent.run.started",
+        manifest,
+        &run_id,
+        started,
+        None,
+    )
+    .await;
 
     let user_text = input
         .get("message")
@@ -274,6 +472,8 @@ pub async fn run_prompt_agent(
                     manifest.tools.iter().any(|t| t == &call.name) || manifest.tools.is_empty(); // empty = all registered tools
                 let step = if !allowed {
                     json!({"tool": call.name, "ok": false, "error": "tool_not_declared"})
+                } else if let Some(perm) = missing_permission(manifest, &call.name) {
+                    json!({"tool": call.name, "ok": false, "error": format!("permission_denied:{perm}")})
                 } else {
                     let tool = ctx.tools.iter().find(|t| t.name() == call.name);
                     match tool {
@@ -325,15 +525,24 @@ pub async fn run_prompt_agent(
         Ok::<(), rawmate_agent_sdk::AgentError>(())
     };
 
-    let result = match run_timeout {
-        Some(limit) => match tokio::time::timeout(limit, result).await {
-            Ok(r) => r,
-            Err(_) => Err(rawmate_agent_sdk::AgentError::Failed(format!(
-                "run timed out after {}s",
-                limit.as_secs()
-            ))),
+    let timed = async {
+        match run_timeout {
+            Some(limit) => match tokio::time::timeout(limit, result).await {
+                Ok(r) => r,
+                Err(_) => Err(rawmate_agent_sdk::AgentError::Failed(format!(
+                    "run timed out after {}s",
+                    limit.as_secs()
+                ))),
+            },
+            None => result.await,
+        }
+    };
+    let result = match cancel {
+        Some(token) => tokio::select! {
+            _ = token.wait_cancelled() => Err(AgentError::Cancelled),
+            r = timed => r,
         },
-        None => result.await,
+        None => timed.await,
     };
 
     match result {
@@ -350,6 +559,15 @@ pub async fn run_prompt_agent(
                 Some(ctx.model.model()),
                 Some(ctx.model.name()),
             );
+            emit_run_event(
+                &ctx.events,
+                "agent.run.completed",
+                manifest,
+                &run_id,
+                started,
+                None,
+            )
+            .await;
             Ok(json!({
                 "run_id": run_id,
                 "answer": answer,
@@ -373,6 +591,15 @@ pub async fn run_prompt_agent(
                 Some(ctx.model.model()),
                 Some(ctx.model.name()),
             );
+            emit_run_event(
+                &ctx.events,
+                "agent.run.failed",
+                manifest,
+                &run_id,
+                started,
+                Some(&msg),
+            )
+            .await;
             Err(e)
         }
     }
@@ -444,16 +671,17 @@ impl AgentRuntime {
         Ok(arc)
     }
 
-    /// Tools visible to an agent: manifest.tools ∩ registered tools.
+    /// Tools visible to an agent: manifest.tools ∩ registered tools, minus
+    /// any tool whose required `permissions` scopes are not declared.
     /// Empty manifest.tools = all registered.
     pub fn tools_for(&self, manifest: &AgentManifest) -> Vec<Arc<dyn Tool>> {
-        if manifest.tools.is_empty() {
-            return self.tools.values().cloned().collect();
-        }
-        manifest
-            .tools
-            .iter()
-            .filter_map(|name| self.tools.get(name).cloned())
+        self.tools
+            .values()
+            .filter(|t| {
+                (manifest.tools.is_empty() || manifest.tools.iter().any(|n| n == t.name()))
+                    && missing_permission(manifest, t.name()).is_none()
+            })
+            .cloned()
             .collect()
     }
 
@@ -465,14 +693,37 @@ impl AgentRuntime {
         input: Value,
         history: Vec<ChatMessage>,
     ) -> Result<Value> {
+        self.run_prompt_inner(manifest, system_prompt, input, history, None)
+            .await
+    }
+
+    /// Like `run_prompt`, but the caller can cancel the in-flight run via
+    /// `token`. A cancelled run is persisted `failed` ("cancelled") and emits
+    /// `agent.run.failed`; already-executed tool side effects are not rolled
+    /// back.
+    pub async fn run_prompt_cancellable(
+        &self,
+        manifest: AgentManifest,
+        system_prompt: String,
+        input: Value,
+        history: Vec<ChatMessage>,
+        token: CancellationToken,
+    ) -> Result<Value> {
+        self.run_prompt_inner(manifest, system_prompt, input, history, Some(&token))
+            .await
+    }
+
+    async fn run_prompt_inner(
+        &self,
+        manifest: AgentManifest,
+        system_prompt: String,
+        input: Value,
+        history: Vec<ChatMessage>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value> {
         let model = self.model_for(&manifest).await?;
         let tools = self.tools_for(&manifest);
         let timeout_secs = self.config.runtime.run_timeout_secs;
-        let agent = PromptAgent {
-            manifest: manifest.clone(),
-            system_prompt,
-            run_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
-        };
         let ctx = RunContext {
             model,
             tools,
@@ -481,8 +732,16 @@ impl AgentRuntime {
             approvals: self.approvals.clone(),
             history,
         };
-        let out = agent.run(input, &ctx).await?;
-        Ok(out)
+        run_prompt_agent(
+            &manifest,
+            &system_prompt,
+            input,
+            &ctx,
+            (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
+            cancel,
+        )
+        .await
+        .map_err(anyhow::Error::from)
     }
 
     /// Sync pending events through the configured EventSync (no-op offline).

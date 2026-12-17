@@ -115,3 +115,57 @@ async fn emit_then_sync_delivers_and_dedupes() {
 
     server.abort();
 }
+
+/// Regression: `rawmate emit` must not persist secret-shaped strings in the
+/// local event queue (payload is redacted in cmd_emit, and memory re-redacts).
+#[test]
+fn emit_redacts_secrets_before_storing() {
+    let dir = temp_dir("redact");
+    let db = dir.join("rawmate.db");
+    let config = dir.join("rawmate.toml");
+    let db_path = db.to_string_lossy().replace('\\', "/");
+    std::fs::write(&config, format!("[runtime]\ndb_path = '{db_path}'\n")).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rawmate");
+    let secret = "sk-abc123def456ghi789";
+    let payload = format!(r#"{{"api_key": "{secret}", "note": "hello"}}"#);
+
+    let out = Command::new(bin)
+        .args(["--config"])
+        .arg(&config)
+        .args([
+            "emit",
+            "--event-type",
+            "company.discovered",
+            "--entity-type",
+            "company",
+            "--entity-id",
+            "redact.example",
+            "--payload",
+            &payload,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("queued:"));
+
+    let memory = rawmate_memory::Memory::open(&db).unwrap();
+    let events = memory.unsynced_events(10).unwrap();
+    assert_eq!(events.len(), 1);
+    let stored = events[0].payload.to_string();
+    assert!(
+        !stored.contains(secret),
+        "secret leaked into stored payload: {stored}"
+    );
+    assert!(stored.contains("[REDACTED]"), "{stored}");
+    assert!(
+        stored.contains("hello"),
+        "non-secret payload lost: {stored}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

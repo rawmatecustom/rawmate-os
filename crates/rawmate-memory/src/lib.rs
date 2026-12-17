@@ -4,12 +4,14 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
@@ -55,7 +57,13 @@ const MIGRATIONS: &[&str] = &[r#"
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
-    "#];
+    "#,
+    // Indexes supporting run/event retention pruning and per-agent listing.
+    r#"
+    CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+    "#,
+];
 
 #[derive(Debug, Clone)]
 pub struct RunRecord {
@@ -92,6 +100,40 @@ pub struct StoredEvent {
     pub license_scope: String,
     pub synced: bool,
     pub created_at: DateTime<Utc>,
+}
+
+/// Point-in-time stats for the local event queue (synced vs pending).
+#[derive(Debug, Clone, Default)]
+pub struct EventQueueStats {
+    /// Events with `synced = 0` awaiting upload.
+    pub pending: u64,
+    /// Events already marked synced.
+    pub synced: u64,
+    /// `created_at` of the oldest pending event, if any.
+    pub oldest_pending: Option<DateTime<Utc>>,
+    /// Pending event counts grouped by `event_type`,
+    /// ordered by count descending then type name.
+    pub pending_by_type: Vec<(String, u64)>,
+}
+
+/// Token usage rolled up across runs, grouped by provider/model.
+#[derive(Debug, Clone)]
+pub struct TokenUsageRow {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// Number of runs contributing token counts to this group.
+    pub runs: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+}
+
+/// Rows deleted by [`Memory::prune_older_than`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneResult {
+    pub runs_deleted: u64,
+    /// Only *synced* events are pruned; unsynced events are never deleted
+    /// by retention so queued uploads cannot be silently lost.
+    pub events_deleted: u64,
 }
 
 pub struct Memory {
@@ -293,6 +335,58 @@ impl Memory {
         Ok(out)
     }
 
+    /// Steps recorded for a run, in the order they were appended.
+    /// Returns `None` if the run does not exist; `Some(Value::Array)`
+    /// (possibly empty) otherwise.
+    pub fn get_run_steps(&self, id: &str) -> Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let steps: Option<String> = conn
+            .query_row("SELECT steps FROM runs WHERE id=?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(steps.map(|s| serde_json::from_str(&s).unwrap_or(Value::Array(vec![]))))
+    }
+
+    /// Runs for a single agent, newest first.
+    pub fn list_runs_by_agent(&self, agent_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
+        // Same mutex discipline as list_runs: collect ids, release the lock,
+        // then hydrate via get_run().
+        let ids = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id FROM runs WHERE agent_id=?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map(params![agent_id, limit as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = self.get_run(&id)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Most recently created run for `agent_id`, if any.
+    pub fn get_latest_run(&self, agent_id: &str) -> Result<Option<RunRecord>> {
+        Ok(self.list_runs_by_agent(agent_id, 1)?.into_iter().next())
+    }
+
+    /// Run counts grouped by `status`, ordered by status name.
+    pub fn count_runs_by_status(&self) -> Result<Vec<(String, u64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM runs GROUP BY status ORDER BY status")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(|(s, c)| (s, c as u64)).collect())
+    }
+
     // ---------- Events ----------
 
     pub fn insert_event(
@@ -301,6 +395,10 @@ impl Memory {
         payload_json: &str,
         provenance_json: &str,
     ) -> Result<bool> {
+        // Defense in depth: redact secret-shaped strings at the persistence
+        // boundary so no caller (CLI, runtime, sync, tests) can store them.
+        let payload_json = rawmate_config::redact_secrets(payload_json);
+        let provenance_json = rawmate_config::redact_secrets(provenance_json);
         let conn = self.conn.lock().unwrap();
         let vis = serde_json::to_string(&e.visibility)?;
         let vis = vis.trim_matches('"').to_string();
@@ -392,6 +490,79 @@ impl Memory {
         Ok(())
     }
 
+    /// Queue health: pending/synced totals, oldest pending timestamp,
+    /// and per-`event_type` pending counts.
+    pub fn event_queue_stats(&self) -> Result<EventQueueStats> {
+        let conn = self.conn.lock().unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM events WHERE synced = 0", [], |r| {
+                r.get(0)
+            })?;
+        let synced: i64 =
+            conn.query_row("SELECT COUNT(*) FROM events WHERE synced = 1", [], |r| {
+                r.get(0)
+            })?;
+        let oldest: Option<String> = conn
+            .query_row(
+                "SELECT MIN(created_at) FROM events WHERE synced = 0",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut stmt = conn.prepare(
+            "SELECT event_type, COUNT(*) FROM events WHERE synced = 0
+             GROUP BY event_type ORDER BY COUNT(*) DESC, event_type",
+        )?;
+        let pending_by_type = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(t, c)| (t, c as u64))
+            .collect();
+        Ok(EventQueueStats {
+            pending: pending as u64,
+            synced: synced as u64,
+            oldest_pending: oldest.as_deref().and_then(parse_ts),
+            pending_by_type,
+        })
+    }
+
+    /// Token usage aggregated per (provider, model) across all runs that
+    /// recorded token counts. `provider`/`model` are `None` when unset.
+    pub fn token_usage_summary(&self) -> Result<Vec<TokenUsageRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT provider, model, COUNT(*),
+                    COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0)
+             FROM runs
+             WHERE tokens_in IS NOT NULL OR tokens_out IS NOT NULL
+             GROUP BY provider, model
+             ORDER BY provider, model",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(provider, model, runs, tin, tout)| TokenUsageRow {
+                provider,
+                model,
+                runs: runs as u64,
+                tokens_in: tin as u64,
+                tokens_out: tout as u64,
+            })
+            .collect())
+    }
+
     // ---------- KV ----------
 
     pub fn kv_get(&self, key: &str) -> Result<Option<Value>> {
@@ -413,11 +584,85 @@ impl Memory {
         )?;
         Ok(())
     }
+
+    /// Delete a key. Returns `true` if a row was removed.
+    pub fn kv_delete(&self, key: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM kv WHERE key=?1", params![key])?;
+        Ok(n > 0)
+    }
+
+    /// Typed [`kv_get`](Self::kv_get): deserialize the stored JSON value
+    /// into `T`. Returns `Ok(None)` when the key is absent *or* the stored
+    /// value fails to deserialize as `T`.
+    pub fn kv_get_typed<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        Ok(self
+            .kv_get(key)?
+            .and_then(|v| serde_json::from_value(v).ok()))
+    }
+
+    /// Typed [`kv_set`](Self::kv_set): serialize any `Serialize` value to
+    /// JSON before storing.
+    pub fn kv_set_typed<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.kv_set(key, &serde_json::to_value(value)?)
+    }
+
+    /// All `(key, value)` pairs whose key starts with `prefix`.
+    ///
+    /// Namespacing convention: use `"<ns>:<name>"` keys (e.g.
+    /// `kv_set("sync:cursor", ...)`) and list a namespace with
+    /// `kv_list_prefix("sync:")`.
+    pub fn kv_list_prefix(&self, prefix: &str) -> Result<Vec<(String, Value)>> {
+        // Escape LIKE metacharacters so the prefix matches literally.
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM kv WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")?;
+        let rows = stmt
+            .query_map(params![format!("{escaped}%")], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::from_str(&v).unwrap_or(Value::Null)))
+            .collect())
+    }
+
+    // ---------- Maintenance ----------
+
+    /// Delete runs (and their embedded step logs) created before `cutoff`,
+    /// plus *synced* events created before `cutoff`. Unsynced events are
+    /// always preserved so queued uploads are never silently dropped.
+    ///
+    /// `created_at` columns store RFC 3339 UTC timestamps, so a plain
+    /// string comparison against `cutoff` is correct.
+    pub fn prune_older_than(&self, cutoff: DateTime<Utc>) -> Result<PruneResult> {
+        let cutoff_s = cutoff.to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let runs_deleted =
+            tx.execute("DELETE FROM runs WHERE created_at < ?1", params![cutoff_s])? as u64;
+        let events_deleted = tx.execute(
+            "DELETE FROM events WHERE created_at < ?1 AND synced = 1",
+            params![cutoff_s],
+        )? as u64;
+        tx.commit()?;
+        Ok(PruneResult {
+            runs_deleted,
+            events_deleted,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rawmate_agent_protocol::EventEnvelope;
+    use serde_json::json;
 
     #[test]
     fn run_lifecycle() {
@@ -507,5 +752,258 @@ mod tests {
         assert!(mem.insert_event(&e, &pj, &pr).unwrap());
         assert!(!mem.insert_event(&e, &pj, &pr).unwrap()); // dedupe
         assert_eq!(mem.unsynced_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_event_redacts_payload_and_provenance() {
+        let mem = Memory::in_memory().unwrap();
+        let secret = "sk-abc123def456ghi789";
+        let mut e = envelope("a", "company.discovered", "secret.example");
+        e.payload = serde_json::json!({"api_key": secret, "note": "keep me"});
+        e.provenance.evidence_refs = vec![secret.to_string()];
+        e.validate().unwrap();
+
+        let pj = serde_json::to_string(&e.payload).unwrap();
+        let pr = serde_json::to_string(&e.provenance).unwrap();
+        assert!(mem.insert_event(&e, &pj, &pr).unwrap());
+
+        let stored = mem.unsynced_events(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        let payload = stored[0].payload.to_string();
+        let prov = stored[0].provenance.to_string();
+        assert!(
+            !payload.contains(secret),
+            "secret leaked into payload: {payload}"
+        );
+        assert!(
+            !prov.contains(secret),
+            "secret leaked into provenance: {prov}"
+        );
+        assert!(payload.contains("[REDACTED]"), "{payload}");
+        assert!(prov.contains("[REDACTED]"), "{prov}");
+        assert!(
+            payload.contains("keep me"),
+            "non-secret payload lost: {payload}"
+        );
+    }
+
+    fn envelope(agent: &str, event_type: &str, entity_id: &str) -> EventEnvelope {
+        EventEnvelope::new(
+            agent,
+            None,
+            event_type,
+            "company",
+            entity_id,
+            serde_json::json!({}),
+            rawmate_agent_protocol::Provenance {
+                source: "t".into(),
+                method: rawmate_agent_protocol::ProvenanceMethod::UserInput,
+                evidence_refs: vec![],
+                confidence: None,
+                inferred: false,
+            },
+            rawmate_agent_protocol::Visibility::Private,
+        )
+    }
+
+    fn insert(mem: &Memory, e: &EventEnvelope) {
+        e.validate().unwrap();
+        let pj = serde_json::to_string(&e.payload).unwrap();
+        let pr = serde_json::to_string(&e.provenance).unwrap();
+        assert!(mem.insert_event(e, &pj, &pr).unwrap());
+    }
+
+    #[test]
+    fn kv_typed_roundtrip_delete_and_prefix() {
+        let mem = Memory::in_memory().unwrap();
+        mem.kv_set_typed("sync:cursor", &serde_json::json!({"offset": 42}))
+            .unwrap();
+        mem.kv_set_typed("sync:token", &"abc").unwrap();
+        mem.kv_set_typed("other:key", &1u32).unwrap();
+
+        let cur: Option<serde_json::Value> = mem.kv_get_typed("sync:cursor").unwrap();
+        assert_eq!(cur.unwrap()["offset"], 42);
+        // Untyped view agrees.
+        assert_eq!(mem.kv_get("sync:token").unwrap(), Some(json!("abc")));
+
+        let ns = mem.kv_list_prefix("sync:").unwrap();
+        assert_eq!(ns.len(), 2);
+        assert!(ns.iter().all(|(k, _)| k.starts_with("sync:")));
+        assert!(mem.kv_list_prefix("sync:cursor").unwrap().len() == 1);
+        // LIKE metacharacters in the prefix are literal.
+        assert!(mem.kv_list_prefix("sync:%").unwrap().is_empty());
+
+        assert!(mem.kv_delete("sync:token").unwrap());
+        assert!(!mem.kv_delete("sync:token").unwrap());
+        assert!(mem.kv_get("sync:token").unwrap().is_none());
+    }
+
+    #[test]
+    fn run_step_and_status_queries() {
+        let mem = Memory::in_memory().unwrap();
+        let a1 = mem.create_run("agent-a", None, "chat", &json!({})).unwrap();
+        let a2 = mem.create_run("agent-a", None, "chat", &json!({})).unwrap();
+        let _b1 = mem.create_run("agent-b", None, "chat", &json!({})).unwrap();
+
+        // a1 finishes with two ordered steps and token usage.
+        mem.finish_run(
+            &a1,
+            "completed",
+            Some(&json!({"answer": "x"})),
+            None,
+            &json!([{"tool": "echo", "ok": true}, {"tool": "uuid", "ok": true}]),
+            Some(11),
+            Some(7),
+            Some("gpt-4o-mini"),
+            Some("openai"),
+        )
+        .unwrap();
+        mem.start_run(&a2).unwrap();
+
+        // Steps come back in append order.
+        let steps = mem.get_run_steps(&a1).unwrap().unwrap();
+        let arr = steps.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["tool"], "echo");
+        assert_eq!(arr[1]["tool"], "uuid");
+        assert!(mem.get_run_steps("nope").unwrap().is_none());
+
+        // Per-agent listing and latest-run lookup.
+        let a_runs = mem.list_runs_by_agent("agent-a", 10).unwrap();
+        assert_eq!(a_runs.len(), 2);
+        assert!(a_runs.iter().all(|r| r.agent_id == "agent-a"));
+        let latest = mem.get_latest_run("agent-a").unwrap().unwrap();
+        assert_eq!(latest.id, a2); // a2 created after a1
+        assert!(mem.get_latest_run("agent-z").unwrap().is_none());
+
+        // Status histogram.
+        let counts = mem.count_runs_by_status().unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("completed".to_string(), 1u64),
+                ("queued".to_string(), 1u64),
+                ("running".to_string(), 1u64),
+            ]
+        );
+    }
+
+    #[test]
+    fn event_queue_stats_counts_pending_by_type() {
+        let mem = Memory::in_memory().unwrap();
+        insert(&mem, &envelope("a", "company.discovered", "x.com"));
+        insert(&mem, &envelope("a", "company.discovered", "y.com"));
+        let e3 = envelope("b", "quote.received", "z.com");
+        insert(&mem, &e3);
+
+        let stats = mem.event_queue_stats().unwrap();
+        assert_eq!(stats.pending, 3);
+        assert_eq!(stats.synced, 0);
+        assert!(stats.oldest_pending.is_some());
+        assert_eq!(
+            stats.pending_by_type,
+            vec![
+                ("company.discovered".to_string(), 2u64),
+                ("quote.received".to_string(), 1u64),
+            ]
+        );
+
+        // Sync one event: pending drops, synced rises, per-type shrinks.
+        let id = mem.unsynced_events(10).unwrap()[0].event_id.clone();
+        mem.mark_events_synced(&[id]).unwrap();
+        let stats = mem.event_queue_stats().unwrap();
+        assert_eq!(stats.pending, 2);
+        assert_eq!(stats.synced, 1);
+        assert_eq!(stats.pending_by_type[0].1, 1); // discovered now 1... or quote 1
+        assert_eq!(stats.pending_by_type.len(), 2);
+    }
+
+    #[test]
+    fn token_usage_summary_groups_by_provider_model() {
+        let mem = Memory::in_memory().unwrap();
+        for (provider, model, tin, tout) in [
+            ("openai", "gpt-4o-mini", 10u64, 5u64),
+            ("openai", "gpt-4o-mini", 20, 7),
+            ("anthropic", "claude-x", 3, 4),
+        ] {
+            let id = mem.create_run("a", None, "chat", &json!({})).unwrap();
+            mem.finish_run(
+                &id,
+                "completed",
+                None,
+                None,
+                &json!([]),
+                Some(tin),
+                Some(tout),
+                Some(model),
+                Some(provider),
+            )
+            .unwrap();
+        }
+        // A run with no token data must not appear.
+        let bare = mem.create_run("a", None, "chat", &json!({})).unwrap();
+        mem.finish_run(
+            &bare,
+            "completed",
+            None,
+            None,
+            &json!([]),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let rows = mem.token_usage_summary().unwrap();
+        assert_eq!(rows.len(), 2);
+        let openai = rows
+            .iter()
+            .find(|r| r.provider.as_deref() == Some("openai"))
+            .unwrap();
+        assert_eq!(openai.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(openai.runs, 2);
+        assert_eq!(openai.tokens_in, 30);
+        assert_eq!(openai.tokens_out, 12);
+        let claude = rows
+            .iter()
+            .find(|r| r.provider.as_deref() == Some("anthropic"))
+            .unwrap();
+        assert_eq!(claude.tokens_in, 3);
+    }
+
+    #[test]
+    fn prune_older_than_respects_cutoff_and_preserves_unsynced_events() {
+        let mem = Memory::in_memory().unwrap();
+        let run = mem.create_run("a", None, "chat", &json!({})).unwrap();
+        insert(&mem, &envelope("a", "company.discovered", "x.com")); // stays unsynced
+        let synced = envelope("a", "quote.received", "y.com");
+        insert(&mem, &synced);
+        let sid = synced.event_id.clone();
+        mem.mark_events_synced(std::slice::from_ref(&sid)).unwrap();
+
+        // Past cutoff: nothing is old enough.
+        let past = Utc::now() - chrono::Duration::days(1);
+        let res = mem.prune_older_than(past).unwrap();
+        assert_eq!(res, PruneResult::default());
+        assert!(mem.get_run(&run).unwrap().is_some());
+        assert_eq!(
+            mem.event_queue_stats().unwrap().pending + mem.event_queue_stats().unwrap().synced,
+            2
+        );
+
+        // Future cutoff: everything is older. Runs go; only synced events go.
+        let future = Utc::now() + chrono::Duration::days(1);
+        let res = mem.prune_older_than(future).unwrap();
+        assert_eq!(res.runs_deleted, 1);
+        assert_eq!(res.events_deleted, 1);
+        assert!(mem.get_run(&run).unwrap().is_none());
+        let stats = mem.event_queue_stats().unwrap();
+        assert_eq!(stats.pending, 1); // unsynced event survives
+        assert_eq!(stats.synced, 0);
+        assert_eq!(
+            stats.pending_by_type,
+            vec![("company.discovered".to_string(), 1)]
+        );
     }
 }
