@@ -170,7 +170,9 @@ async fn collecting_sink_records_events() {
         },
         rawmate_agent_protocol::Visibility::Private,
     );
-    rawmate_agent_sdk::EventSink::emit(&sink, envelope).await.unwrap();
+    rawmate_agent_sdk::EventSink::emit(&sink, envelope)
+        .await
+        .unwrap();
     assert_eq!(sink.len(), 1);
     assert_eq!(sink.events()[0].entity.id, "acme");
 }

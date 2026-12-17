@@ -469,14 +469,10 @@ impl DirectoryIndex {
             use tokio::io::AsyncWriteExt;
             let mut file = tokio::fs::File::create(&tmp).await.map_err(io_err)?;
             let mut written: u64 = 0;
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| DirectoryError::Download {
-                    url: url.to_string(),
-                    message: e.to_string(),
-                })?
-            {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| DirectoryError::Download {
+                url: url.to_string(),
+                message: e.to_string(),
+            })? {
                 written += chunk.len() as u64;
                 if written > opts.max_bytes {
                     return Err(DirectoryError::TooLarge {
@@ -897,10 +893,7 @@ mod tests {
     #[test]
     fn parse_sha256_sidecar_accepts_bare_and_sum_formats() {
         let hex = "a".repeat(64);
-        assert_eq!(
-            parse_sha256_sidecar(&hex).as_deref(),
-            Some(hex.as_str())
-        );
+        assert_eq!(parse_sha256_sidecar(&hex).as_deref(), Some(hex.as_str()));
         assert_eq!(
             parse_sha256_sidecar(&format!("{hex}  snapshot.json.gz")).as_deref(),
             Some(hex.as_str())
