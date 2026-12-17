@@ -100,6 +100,15 @@ pub struct Usage {
     pub completion_tokens: u64,
 }
 
+impl Usage {
+    /// Total billed-ish tokens (prompt + completion). Providers that report
+    /// auxiliary token counts (cache reads, reasoning/thoughts tokens) may
+    /// bill slightly more than this sum; treat as a lower bound.
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatResult {
     pub content: String,
@@ -126,12 +135,34 @@ pub enum ModelError {
     RateLimited { provider: String },
     #[error("provider {provider} auth failed (check API key)")]
     Auth { provider: String },
+    /// The request exceeded the model's context window. Retrying the same
+    /// payload will never succeed — the runtime must shrink the prompt or
+    /// fail honestly.
+    #[error("provider {provider} rejected request: context length exceeded ({message})")]
+    ContextLength { provider: String, message: String },
+    /// Permanent client error (malformed request, unknown model, etc.).
+    /// Not retryable.
+    #[error("provider {provider} rejected request: {message}")]
+    BadRequest { provider: String, message: String },
     #[error("model does not support required capability: {capability}")]
     UnsupportedCapability { capability: &'static str },
     #[error("model call timed out")]
     Timeout,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl ModelError {
+    /// Whether retrying the same request could plausibly succeed.
+    /// Auth, context-length, capability, and bad-request errors are
+    /// permanent; rate limits, transient provider errors, and timeouts
+    /// are retryable.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            ModelError::RateLimited { .. } | ModelError::Provider { .. } | ModelError::Timeout
+        )
+    }
 }
 
 pub type ModelResult<T> = Result<T, ModelError>;
@@ -246,8 +277,168 @@ pub fn build_provider(cfg: ProviderConfig) -> ModelResult<Box<dyn ModelProvider>
     }
 }
 
-// ---------- Shared HTTP retry helper ----------
+// ---------- Shared HTTP retry + error-classification helpers ----------
 
+/// Retry policy for transient model-call failures. Backoff is exponential
+/// (`base_delay * 2^attempt`, capped at `max_delay`) with optional jitter.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Number of *retries* after the first attempt (0 = single attempt).
+    pub max_retries: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+    /// Add up to 25% jitter to each backoff to avoid synchronized retries.
+    pub jitter: bool,
+}
+
+impl RetryPolicy {
+    pub fn new(max_retries: u32) -> Self {
+        Self {
+            max_retries,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+            jitter: true,
+        }
+    }
+
+    /// Backoff for the given (0-based) retry attempt. `seed` feeds the
+    /// jitter so tests can pass a fixed value for determinism.
+    pub fn delay_for(&self, attempt: u32, seed: u64) -> Duration {
+        // Cap the exponent so saturating_mul never sees a huge shift.
+        let shift = attempt.min(10);
+        let mut delay = self.base_delay.saturating_mul(2u32.saturating_pow(shift));
+        if delay > self.max_delay {
+            delay = self.max_delay;
+        }
+        if self.jitter {
+            let nanos = delay.as_nanos() as u64;
+            // Jitter in [0, 25%) of the delay.
+            let r = splitmix64(seed ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            delay += Duration::from_nanos(nanos.saturating_mul(r % 25) / 100);
+        }
+        delay
+    }
+}
+
+/// Tiny deterministic PRNG (splitmix64) — avoids pulling in `rand` for
+/// jitter. Not cryptographic; only spreads retry times.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn jitter_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() ^ u64::from(d.subsec_nanos()))
+        .unwrap_or(0)
+}
+
+/// Does this HTTP error body look like a context-window overflow?
+fn is_context_length_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 404 | 413 | 422) {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context_length",
+        "maximum context",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "token limit",
+        "exceeds the maximum",
+        "reduce the length",
+        "request too large",
+    ];
+    MARKERS.iter().any(|m| b.contains(m))
+}
+
+/// Map an HTTP status + response body to a typed [`ModelError`]. Shared by
+/// all HTTP adapters so auth / rate-limit / context-length / transient
+/// classification stays consistent.
+fn classify_http_error(provider: &str, status: u16, body: &str) -> ModelError {
+    let snippet = body.get(..300).unwrap_or(body);
+    let message = format!("HTTP {status}: {snippet}");
+    match status {
+        401 | 403 => ModelError::Auth {
+            provider: provider.into(),
+        },
+        429 => ModelError::RateLimited {
+            provider: provider.into(),
+        },
+        s if is_context_length_error(s, body) => ModelError::ContextLength {
+            provider: provider.into(),
+            message,
+        },
+        // Transient statuses worth retrying: request timeout, too early,
+        // and all 5xx.
+        408 | 425 | 500..=599 => ModelError::Provider {
+            provider: provider.into(),
+            message,
+        },
+        // Other 4xx are permanent client errors — do not retry.
+        400..=499 => ModelError::BadRequest {
+            provider: provider.into(),
+            message,
+        },
+        _ => ModelError::Provider {
+            provider: provider.into(),
+            message,
+        },
+    }
+}
+
+/// Retry `f` while it returns a retryable [`ModelError`] or the per-attempt
+/// `timeout` elapses. Backoff is exponential with jitter; the sleep is
+/// injectable so tests can use a fake sleeper.
+async fn with_retries_inner<F, Fut, T, S, SFut>(
+    provider: &str,
+    policy: &RetryPolicy,
+    timeout: Duration,
+    sleep: &S,
+    f: F,
+) -> ModelResult<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ModelResult<T>>,
+    S: Fn(Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match tokio::time::timeout(timeout, f()).await {
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => {
+                if !e.is_retryable() || attempt >= policy.max_retries {
+                    return Err(e);
+                }
+                let delay = policy.delay_for(attempt, jitter_seed());
+                tracing::warn!(provider, attempt, error = %e, ?delay, "model call failed, retrying");
+                sleep(delay).await;
+                attempt += 1;
+            }
+            Err(_) => {
+                if attempt >= policy.max_retries {
+                    return Err(ModelError::Timeout);
+                }
+                let delay = policy.delay_for(attempt, jitter_seed());
+                tracing::warn!(provider, attempt, ?delay, "model call timed out, retrying");
+                sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Convenience wrapper used by the adapters: default [`RetryPolicy`] +
+/// real `tokio::time::sleep`.
 async fn with_retries<F, Fut, T>(
     provider: &str,
     max_retries: u32,
@@ -258,32 +449,8 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = ModelResult<T>>,
 {
-    let mut attempt = 0;
-    loop {
-        match tokio::time::timeout(timeout, f()).await {
-            Ok(Ok(v)) => return Ok(v),
-            Ok(Err(e)) => {
-                let retryable = matches!(
-                    e,
-                    ModelError::RateLimited { .. } | ModelError::Provider { .. }
-                );
-                if !retryable || attempt >= max_retries {
-                    return Err(e);
-                }
-                let backoff = Duration::from_millis(500 * 2u64.pow(attempt));
-                tracing::warn!(provider, attempt, error = %e, "model call failed, retrying");
-                tokio::time::sleep(backoff).await;
-                attempt += 1;
-            }
-            Err(_) => {
-                if attempt >= max_retries {
-                    return Err(ModelError::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
-                attempt += 1;
-            }
-        }
-    }
+    let policy = RetryPolicy::new(max_retries);
+    with_retries_inner(provider, &policy, timeout, &|d| tokio::time::sleep(d), f).await
 }
 
 // ---------- OpenAI-compatible adapter ----------
@@ -318,7 +485,10 @@ pub mod openai_compatible {
                 model: model.into(),
                 timeout,
                 max_retries,
-                client: reqwest::Client::new(),
+                client: reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new()),
             }
         }
     }
@@ -452,70 +622,69 @@ pub mod openai_compatible {
                         }
                     })?;
                     let status = res.status();
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err(ModelError::Auth {
-                            provider: provider.clone(),
-                        });
-                    }
-                    if status.as_u16() == 429 {
-                        return Err(ModelError::RateLimited {
-                            provider: provider.clone(),
-                        });
-                    }
                     if !status.is_success() {
                         let text = res.text().await.unwrap_or_default();
-                        return Err(ModelError::Provider {
-                            provider: provider.clone(),
-                            message: format!("HTTP {status}: {}", &text[..text.len().min(300)]),
-                        });
+                        return Err(classify_http_error(&provider, status.as_u16(), &text));
                     }
-                    let parsed: OaiResponse =
-                        res.json().await.map_err(|e| ModelError::Provider {
-                            provider: provider.clone(),
-                            message: format!("bad response json: {e}"),
-                        })?;
-                    let choice =
-                        parsed
-                            .choices
-                            .into_iter()
-                            .next()
-                            .ok_or_else(|| ModelError::Provider {
-                                provider: provider.clone(),
-                                message: "no choices".into(),
-                            })?;
-                    let tool_calls = choice
-                        .message
-                        .tool_calls
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|t| ToolCall {
-                            id: t.id,
-                            name: t.function.name,
-                            arguments: t.function.arguments,
-                        })
-                        .collect();
-                    Ok(ChatResult {
-                        content: choice.message.content.unwrap_or_default(),
-                        tool_calls,
-                        usage: Usage {
-                            prompt_tokens: parsed
-                                .usage
-                                .as_ref()
-                                .and_then(|u| u.prompt_tokens)
-                                .unwrap_or(0),
-                            completion_tokens: parsed
-                                .usage
-                                .as_ref()
-                                .and_then(|u| u.completion_tokens)
-                                .unwrap_or(0),
-                        },
-                        model,
-                        provider,
-                    })
+                    let body = res.text().await.map_err(|e| ModelError::Provider {
+                        provider: provider.clone(),
+                        message: format!("bad response body: {e}"),
+                    })?;
+                    parse_response(&provider, &model, &body)
                 }
             })
             .await
         }
+    }
+
+    /// Parse a raw `/chat/completions` JSON body into a [`ChatResult`].
+    /// Separated from the HTTP layer so it can be unit-tested with fixtures.
+    pub(crate) fn parse_response(
+        provider: &str,
+        model: &str,
+        body: &str,
+    ) -> ModelResult<ChatResult> {
+        let parsed: OaiResponse = serde_json::from_str(body).map_err(|e| ModelError::Provider {
+            provider: provider.into(),
+            message: format!("bad response json: {e}"),
+        })?;
+        let choice = parsed
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| ModelError::Provider {
+                provider: provider.into(),
+                message: "no choices".into(),
+            })?;
+        let tool_calls = choice
+            .message
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| ToolCall {
+                id: t.id,
+                name: t.function.name,
+                arguments: t.function.arguments,
+            })
+            .collect();
+        Ok(ChatResult {
+            content: choice.message.content.unwrap_or_default(),
+            tool_calls,
+            usage: Usage {
+                prompt_tokens: parsed
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.prompt_tokens)
+                    .unwrap_or(0),
+                completion_tokens: parsed
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.completion_tokens)
+                    .unwrap_or(0),
+            },
+            model: model.into(),
+            provider: provider.into(),
+        })
     }
 
     fn role_str(r: &ChatRole) -> &'static str {
@@ -560,7 +729,10 @@ pub mod anthropic {
                 model: model.into(),
                 timeout,
                 max_retries,
-                client: reqwest::Client::new(),
+                client: reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new()),
             }
         }
     }

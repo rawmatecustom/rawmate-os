@@ -15,3 +15,6 @@ rawmate-agent-protocol.workspace = true
 rawmate-models.workspace = true
 rawmate-memory.workspace = true
 reqwest.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -34,6 +34,61 @@ pub struct DirectoryConfig {
     /// a clear "not configured" error rather than returning empty results.
     #[serde(default)]
     pub snapshot_path: Option<String>,
+    /// Base URL of the RawMate directory API (e.g.
+    /// `https://app.rawmate.com`). When set together with `token_env`, the
+    /// directory tools call `GET {api_base_url}/api/v1/companies[...]`
+    /// instead of the local snapshot. The local snapshot remains the default
+    /// when this is unset — everything still works fully offline.
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    /// Name of the environment variable holding the directory API token
+    /// (`rmt_...`). The value is resolved at call time and is NEVER stored in
+    /// config, logged, or serialized — same convention as `key_env`.
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
+/// Resolved directory-API settings (base URL + env var *name*). Constructed
+/// via [`DirectoryConfig::api`]; contains no secret material.
+#[derive(Debug, Clone)]
+pub struct DirectoryApiConfig {
+    pub base_url: String,
+    pub token_env: String,
+}
+
+impl DirectoryApiConfig {
+    /// Resolve the bearer token from the environment at call time.
+    /// Returns `None` when the env var is unset or empty. The value is never
+    /// logged or stored.
+    pub fn token(&self) -> Option<String> {
+        resolve_env_nonempty(&self.token_env)
+    }
+}
+
+impl DirectoryConfig {
+    /// The directory API settings, or `None` when either half is missing.
+    /// Both `api_base_url` and `token_env` must be present for API mode;
+    /// a partial config is treated as unconfigured (offline snapshot mode).
+    pub fn api(&self) -> Option<DirectoryApiConfig> {
+        let base_url = self.api_base_url.as_deref()?.trim();
+        let token_env = self.token_env.as_deref()?.trim();
+        if base_url.is_empty() || token_env.is_empty() {
+            return None;
+        }
+        Some(DirectoryApiConfig {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token_env: token_env.to_string(),
+        })
+    }
+}
+
+/// Read a non-empty env var by name. Shared by provider keys and the
+/// directory API token; values are never logged.
+pub fn resolve_env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,7 +253,8 @@ fn dirs_home() -> Option<PathBuf> {
 /// Loads config: file (first existing candidate) then `RAWMATE_*` env overlay.
 /// Env overlay supports `RAWMATE_MODEL_DEFAULT_PROVIDER`,
 /// `RAWMATE_MODEL_DEFAULT_MODEL`, `RAWMATE_NETWORK_API_BASE_URL`,
-/// `RAWMATE_RUNTIME_DB_PATH`.
+/// `RAWMATE_RUNTIME_DB_PATH`, `RAWMATE_DIRECTORY_SNAPSHOT`,
+/// `RAWMATE_DIRECTORY_API_BASE_URL`, `RAWMATE_DIRECTORY_TOKEN_ENV`.
 pub fn load() -> anyhow::Result<Config> {
     let mut cfg = Config::default();
     for candidate in config_candidates() {
@@ -238,6 +294,16 @@ fn apply_env_overlay(cfg: &mut Config) {
     if let Ok(v) = std::env::var("RAWMATE_DIRECTORY_SNAPSHOT") {
         if !v.is_empty() {
             cfg.directory.snapshot_path = Some(v);
+        }
+    }
+    if let Ok(v) = std::env::var("RAWMATE_DIRECTORY_API_BASE_URL") {
+        if !v.is_empty() {
+            cfg.directory.api_base_url = Some(v.trim_end_matches('/').to_string());
+        }
+    }
+    if let Ok(v) = std::env::var("RAWMATE_DIRECTORY_TOKEN_ENV") {
+        if !v.is_empty() {
+            cfg.directory.token_env = Some(v);
         }
     }
 }
@@ -342,5 +408,40 @@ mod tests {
     fn keyless_provider_returns_none() {
         let p = ProviderConfig::default();
         assert!(resolve_api_key(&p).is_none());
+    }
+
+    #[test]
+    fn directory_api_config_requires_both_halves() {
+        let mut d = DirectoryConfig::default();
+        assert!(d.api().is_none());
+        d.api_base_url = Some("https://api.example.com/".into());
+        assert!(d.api().is_none(), "token_env missing -> offline mode");
+        d.token_env = Some(" ".into());
+        assert!(d.api().is_none(), "blank token_env -> offline mode");
+        d.token_env = Some("RAWMATE_TEST_DIR_TOKEN".into());
+        let api = d.api().unwrap();
+        assert_eq!(api.base_url, "https://api.example.com");
+        assert_eq!(api.token_env, "RAWMATE_TEST_DIR_TOKEN");
+        assert!(api.token().is_none(), "env var unset -> no token");
+        std::env::set_var("RAWMATE_TEST_DIR_TOKEN", "rmt_secret");
+        assert_eq!(api.token().as_deref(), Some("rmt_secret"));
+        std::env::remove_var("RAWMATE_TEST_DIR_TOKEN");
+    }
+
+    #[test]
+    fn directory_api_parses_from_toml() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [directory]
+            snapshot_path = "snap.json.gz"
+            api_base_url = "https://app.rawmate.com"
+            token_env = "RAWMATE_DIRECTORY_API_TOKEN"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.directory.snapshot_path.as_deref(), Some("snap.json.gz"));
+        let api = cfg.directory.api().unwrap();
+        assert_eq!(api.base_url, "https://app.rawmate.com");
+        assert_eq!(api.token_env, "RAWMATE_DIRECTORY_API_TOKEN");
     }
 }
