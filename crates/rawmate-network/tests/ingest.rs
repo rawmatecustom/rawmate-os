@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use rawmate_agent_protocol::{EventEnvelope, Provenance, ProvenanceMethod, Visibility};
-use rawmate_network::{router, state};
+use rawmate_network::{router, state, state_with_store, SqliteStore, Store};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -7,6 +9,18 @@ async fn start() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state("admin-test"));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// Same as [`start`] but with an explicit store, so the test can read back
+/// exactly what the ingest handler persisted.
+async fn start_with_store(store: Arc<dyn Store>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state_with_store("admin-test", store));
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -140,4 +154,65 @@ async fn rejects_bad_tokens_wrong_scopes_and_invalid_events() {
     let body = post_events(&client, &base, &token, &[wrong_installation]).await;
     assert_eq!(body["accepted"], 0);
     assert_eq!(body["rejected"], 1);
+}
+
+/// Env var for the duration of a test; the name must end in `_API_KEY` (or
+/// `_TOKEN`/`_SECRET`/`_KEY`) so `redact_secrets` treats the value as secret.
+struct EnvGuard {
+    name: &'static str,
+}
+
+impl EnvGuard {
+    fn set(name: &'static str, value: &str) -> Self {
+        // SAFETY: test-only, unique name, value removed on drop.
+        std::env::set_var(name, value);
+        Self { name }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.name);
+    }
+}
+
+/// End-to-end: the real `/api/v1/events` handler must persist a redacted
+/// envelope, not just the store implementations in isolation.
+#[tokio::test]
+async fn ingest_persists_redacted_event_to_sqlite() {
+    let _env = EnvGuard::set("RAWMATE_TEST_HTTP_API_KEY", "http-secret-value-5a7e");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let (base, _server) = start_with_store(store.clone()).await;
+    let client = reqwest::Client::new();
+    let installation = "install-3";
+    let token = issue(&client, &base, installation, &["events:write"]).await;
+
+    let mut secret = event(installation, "secret.example");
+    secret.payload = json!({
+        "name": "secret.example",
+        "provider_api_key": "http-secret-value-5a7e",
+        "install_token": "rmt_live_http_0123456789abcdef"
+    });
+
+    let body = post_events(&client, &base, &token, &[secret]).await;
+    assert_eq!(body["accepted"], 1);
+    assert_eq!(body["rejected"], 0);
+
+    let stored = store.list_events(10).unwrap();
+    assert_eq!(stored.len(), 1, "ingest must persist the event");
+
+    let json = serde_json::to_string(&stored[0]).unwrap();
+    assert!(
+        !json.contains("http-secret-value-5a7e"),
+        "env-style secret persisted in clear: {json}"
+    );
+    assert!(
+        !json.contains("rmt_live_http_0123456789abcdef"),
+        "rmt_ token persisted in clear: {json}"
+    );
+    assert!(json.contains("[REDACTED]"), "expected [REDACTED]: {json}");
+
+    // Non-secret fields survive redaction.
+    assert_eq!(stored[0].payload["name"], "secret.example");
+    assert_eq!(stored[0].event_type, "company.discovered");
 }
