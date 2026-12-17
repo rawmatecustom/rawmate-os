@@ -8,6 +8,9 @@
 # will create a *directory* named rawmate.toml on the host.
 # Alternatively put config in the volume at /home/rawmate/.rawmate/rawmate.toml
 # (that path takes precedence anyway).
+# If the rawmate-data volume was created before the image started chowning
+# /home/rawmate/.rawmate, fix it once with:
+#   docker run --rm -v rawmate-data:/v alpine chown -R 10001:10001 /v
 services:
   rawmate:
     build: .

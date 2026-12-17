@@ -38,7 +38,7 @@ crates/
   rawmate-directory      # local snapshot index used by the directory tools
   rawmate-network        # reference ingest server (axum, scoped rmt_ tokens)
 agents/examples/         # first-party example agents (hello-buyer, buyer-discovery,
-                         # supplier-discovery)
+                         # supplier-discovery, demand-analyst, supplier-outreach-drafter)
 docs/                    # specs and authoring guides
 rawmate.toml.example     # starter config
 ```

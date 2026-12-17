@@ -17,10 +17,13 @@ COPY --from=builder /app/target/release/rawmate /usr/local/bin/rawmate
 WORKDIR /app
 COPY --chown=rawmate:rawmate agents ./agents
 COPY --chown=rawmate:rawmate rawmate.toml.example ./rawmate.toml.example
+# Create and own the runtime state directory before dropping privileges; a
+# named volume mounted here must be writable by uid 10001.
+RUN mkdir -p /home/rawmate/.rawmate && chown rawmate:rawmate /home/rawmate/.rawmate
 USER rawmate
-# Point the runtime DB at the home dir so it lands in the mounted volume,
-# not the (read-only-in-spirit) /app workdir. Override via env if needed.
+# Keep runtime state inside the mounted /home/rawmate/.rawmate volume; /app is
+# not writable by the runtime user. Override via env if needed.
 ENV HOME=/home/rawmate \
-    RAWMATE_RUNTIME_DB_PATH=/home/rawmate/rawmate.db
+    RAWMATE_RUNTIME_DB_PATH=/home/rawmate/.rawmate/rawmate.db
 ENTRYPOINT ["rawmate"]
 CMD ["--help"]

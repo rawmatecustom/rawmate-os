@@ -20,29 +20,34 @@ risks. Phases are gates — do not start N+1 until N's criteria pass.
   CURRENT_STATE.md). P0.3 not recorded. P0.4 partial: workspace, LICENSE,
   README and CI exist; no git remote/public host yet.
 - **Phase 1** — done in substance: 11-crate workspace, BYOK adapters, CLI,
-  SQLite runs/events/KV, CI, Dockerfile/compose. Verified: 50 tests pass, fmt
-  and clippy clean, `doctor` and a zero-key mock run work. Not verified: Docker
-  build, live-provider run. Deviations: rusqlite not sqlx; no `logs` command
-  (runs/run-show/events); repo not public.
-- **Phase 2** — partial. Local installation ID and a reference ingest server
-  (scoped hashed tokens, dedupe, end-to-end CLI sync test) exist. Missing:
-  register/heartbeat/revoke, rate limiting, applied migrations.
-- **Phase 3** — partial. Event envelope, local queue and `emit_event` work;
-  reference ingest implements the contract in memory. Missing: `network_events`
-  table/tenant enforcement, identity/contact tables, contribution queue, and
-  automatic `agent.run.*` emission (not in the runtime).
+  SQLite runs/events/KV, CI, Dockerfile/compose. Verified: 91 tests pass, fmt
+  and clippy clean, `doctor` and a zero-key mock run work, and the CLI directory
+  query works with the local snapshot. Not verified: Docker build, live-provider
+  run. Deviations: rusqlite not sqlx; no `logs` command; repo not public.
+- **Phase 2** — partial. Local installation ID and reference ingest server with
+  scoped hashed tokens, dedupe, `/api/v1/me`, heartbeat stub, rate limiting, a
+  persistence seam, and redaction. Missing: production register/revoke endpoints
+  and applied migrations.
+- **Phase 3** — partial. Event envelope, local queue, `emit_event`, reference
+  ingest, and redaction at persistence boundaries work; the runtime emits
+  `agent.run.started/completed/failed` lifecycle events. Missing:
+  `network_events` table/tenant enforcement, identity/contact tables,
+  contribution queue, and applied migration.
 - **Phase 4** — not started in this repo. The TS enrichment pipeline exists,
   but there is no agent-facing gateway or margin ledger here.
 - **Phase 5** — core done: manifest loader/validator, 7 built-in tools, tool
-  loop, run persistence, `request_approval`. Missing: workflow engine/handoffs/
-  retries/cancel/resume, snapshot download, manifest-driven hard approval
-  gates (approvals are informational; the tool must be called). Live OpenAI
-  run not verified.
+  loop, run persistence, `request_approval`, and lifecycle events. Missing:
+  workflow engine (the crate is still a skeleton), snapshot download, and
+  manifest-driven hard approval gates (approvals are informational; the tool
+  must be called). Live OpenAI run not verified.
 - **Phase 6** — manifests and directory tools done (`hello-buyer`,
-  `buyer-discovery`, `supplier-discovery`). Acceptance not met: only local
-  snapshot and scripted/mock e2e; no live-directory end-to-end run.
-- **Phases 7–11** — not started: no matching crate, commercial/order tables,
-  aggregation, or agent registry/compatibility suite.
+  `buyer-discovery`, `supplier-discovery`, `demand-analyst`,
+  `supplier-outreach-drafter`). Acceptance not met: only local snapshot and
+  scripted/mock e2e; no live-directory end-to-end run.
+- **Phase 7** — matching implemented as a library (hard filters, weighted
+  scoring, `MatchExplanation`, paging); not wired into directory/CLI yet.
+- **Phases 8–11** — not started: commercial/order tables, aggregation, or
+  agent registry/compatibility suite.
 - **Cross-cutting** — OSS readiness partial (LICENSE/README/CI; no public
   remote, gitleaks/NOTICE not verified). SEO recovery is work on the TS product,
   not this repo. Docs debt remains (this roadmap, FIRST_MILESTONE annotated,
