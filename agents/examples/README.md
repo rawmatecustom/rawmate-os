@@ -5,8 +5,12 @@
 | `rawmate/hello-buyer` | buyer | Minimal agent: echo/uuid tool calling and a `company.discovered` event. |
 | `rawmate/buyer-discovery` | buyer | Sourcing-need elicitation with clarifying questions; emits `demand.created` / `company.discovered` (private) from user-stated facts only. |
 | `rawmate/supplier-discovery` | supplier | Capability/ICP elicitation with clarifying questions; emits `capability.observed` / `company.discovered` (private) from supplier-stated facts only. |
+| `rawmate/demand-analyst` | buyer | Turns a vague purchasing need into a structured demand brief; emits `demand.created` (private, `inferred` when the brief is a model interpretation) grounded in directory data. |
+| `rawmate/supplier-outreach-drafter` | supplier | Drafts outreach/quote-response messages for human review only — never sends; approvals-gated, private events only. |
 
-All examples use only built-in tools (`echo`, `uuid`, `emit_event`,
-`request_approval`). Directory and enrichment tools are not yet
-available; the agents are instructed to say so honestly rather than
-fabricate results.
+`hello-buyer` uses only built-in tools (`echo`, `uuid`, `emit_event`,
+`request_approval`). The discovery/analyst/drafter examples also use
+`directory_search` and `company_profile`, which read the local directory
+snapshot (`[directory] snapshot_path` or `RAWMATE_DIRECTORY_SNAPSHOT`) and
+fail honestly when none is configured — the prompts instruct agents to say
+so rather than fabricate results.

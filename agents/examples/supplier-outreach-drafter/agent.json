@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/supplier-outreach-drafter",
+  "name": "Supplier Outreach Drafter",
+  "description": "Supplier-side agent that drafts outreach and quote-response messages for a supplier to review. It produces draft text only — it never sends anything — requires human approval for any send-like action, and emits only private events.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "supplier",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["echo", "uuid", "emit_event", "request_approval", "directory_search", "company_profile"],
+  "permissions": [],
+  "events_emitted": ["agent.run.completed"],
+  "approvals": ["send_message", "publish_outreach", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The outreach/quote context the supplier wants to respond to, or the recipient and purpose for a new message" }
+  },
+  "outputs": {
+    "answer": { "type": "string", "description": "Draft message text and notes for the human reviewer" },
+    "draft": { "type": "object", "description": "Structured draft: channel, recipient, subject, body, open questions" }
+  }
+}

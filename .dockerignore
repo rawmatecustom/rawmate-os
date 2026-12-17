@@ -1,0 +1,24 @@
+# Build context hygiene — keep the Docker build context small and secret-free.
+# Anything matched here is never sent to the daemon.
+
+# Rust build output (multi-GB on dev machines)
+/target
+**/*.rs.bk
+
+# VCS / CI metadata
+/.git
+/.github
+
+# Secrets — never bake into the image
+.env
+.env.*
+!.env.example
+
+# Local runtime data (gitignored; directory snapshot is mounted, not baked)
+/data
+/rawmate.db
+/rawmate.db-*
+
+# Editor / OS noise
+.DS_Store
+node_modules

@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/demand-analyst",
+  "name": "Demand Analyst",
+  "description": "Buyer-side agent that helps a user turn a vague purchasing need into a structured demand brief, grounds supplier suggestions in the local directory, and emits demand.created events — marked inferred when the brief is a model interpretation rather than user-confirmed fact.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["echo", "uuid", "emit_event", "request_approval", "directory_search", "company_profile"],
+  "permissions": [],
+  "events_emitted": ["demand.created", "company.discovered"],
+  "approvals": ["send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The user's purchasing need, answer to a clarifying question, or confirmation of a drafted demand brief" }
+  },
+  "outputs": {
+    "answer": { "type": "string", "description": "Clarifying questions, a structured demand brief, or directory-grounded supplier suggestions" },
+    "demand_brief": { "type": "object", "description": "Structured demand brief once agreed with the user (product, quantity, specs, budget, locations, urgency, terms)" }
+  }
+}

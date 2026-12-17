@@ -2,25 +2,40 @@
 # Build: docker compose up --build
 # Then: docker compose exec rawmate rawmate doctor
 #       docker compose exec rawmate rawmate run --agent /app/agents/examples/hello-buyer/agent.json "hello"
+#
+# Config: drop rawmate.toml in the repo root first (cp rawmate.toml.example
+# rawmate.toml) — it is bind-mounted below. If the file is missing, compose
+# will create a *directory* named rawmate.toml on the host.
+# Alternatively put config in the volume at /home/rawmate/.rawmate/rawmate.toml
+# (that path takes precedence anyway).
 services:
   rawmate:
     build: .
     image: rawmate-os:dev
     working_dir: /app
     volumes:
-      - rawmate-data:/root/.rawmate
+      - rawmate-data:/home/rawmate/.rawmate
       - ./agents:/app/agents:ro
       - ./rawmate.toml:/app/rawmate.toml:ro
+      # Local directory snapshot for directory_search / company_profile tools.
+      # data/ is gitignored — generate/populate it locally first.
+      # - ./data:/app/data:ro
     environment:
-      # Pass through provider keys from your shell/.env — never baked into image
+      # Pass through provider keys from your shell/.env — never baked into image.
+      # key_env names are configurable in rawmate.toml, so add any custom ones here.
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
       RAWMATE_TOKEN: ${RAWMATE_TOKEN:-}
+      # Optional: point directory tools at a snapshot inside the container.
+      # RAWMATE_DIRECTORY_SNAPSHOT: /app/data/directory-snapshot.json.gz
     stdin_open: true
     tty: true
+    # No ports published — the CLI is interactive. To expose the reference
+    # ingest server, run: docker compose exec rawmate rawmate server --port 8787
+    # and add `ports: ["8787:8787"]` here.
 
 volumes:
   rawmate-data:
