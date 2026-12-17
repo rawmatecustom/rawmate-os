@@ -43,6 +43,18 @@ tests).
 a clear "directory snapshot not configured" error. They never invent companies,
 prices, or contacts.
 
+## Fleet integration (2026-12-18)
+
+- Ran 4 Hermes workers plus OpenCode/Kilo CLI checks. Fixed the SDK
+  tool-context borrow, directory test fixtures, runtime e2e lifecycle
+  expectations, and matching clippy issues.
+- Integrated commits c8f0d9b, 40069b7, dc493c3, a930501, 7f57a9f, 5fe6e64,
+  87e8c56.
+- 91 tests pass; fmt and clippy clean; release CLI build passes.
+- Open: workflow engine is still a skeleton (0 tests); matching/workflow are
+  not wired into the runtime/CLI; Docker build unverified; production repo
+  P0.1/P0.2/P0.4 blockers.
+
 ## Phase index (as of 2026-12-16)
 
 - Phase 1 scaffold — complete (80abb3a); extended by the directory and sync
