@@ -7,3 +7,7 @@ rust-version.workspace = true
 description = "Deterministic matching + explainable scoring for the RawMate directory"
 
 [dependencies]
+rawmate-directory.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

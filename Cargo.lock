@@ -1107,6 +1107,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1115,6 +1116,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "rawmate-agent-protocol",
  "rawmate-agent-sdk",
@@ -1151,9 +1153,13 @@ name = "rawmate-directory"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hex",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1175,6 +1181,12 @@ dependencies = [
 [[package]]
 name = "rawmate-matching"
 version = "0.1.0"
+dependencies = [
+ "rawmate-directory",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "rawmate-memory"
@@ -1183,6 +1195,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "rawmate-agent-protocol",
+ "rawmate-config",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1215,11 +1228,14 @@ dependencies = [
  "chrono",
  "hex",
  "rawmate-agent-protocol",
+ "rawmate-config",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
