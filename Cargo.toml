@@ -12,6 +12,8 @@ members = [
     "crates/rawmate-tools",
     "crates/rawmate-runtime",
     "crates/rawmate-network",
+    "crates/rawmate-workflow",
+    "crates/rawmate-matching",
 ]
 
 [workspace.package]
@@ -31,6 +33,8 @@ rawmate-events = { path = "crates/rawmate-events" }
 rawmate-tools = { path = "crates/rawmate-tools" }
 rawmate-runtime = { path = "crates/rawmate-runtime" }
 rawmate-network = { path = "crates/rawmate-network" }
+rawmate-workflow = { path = "crates/rawmate-workflow" }
+rawmate-matching = { path = "crates/rawmate-matching" }
 
 anyhow = "1"
 async-trait = "0.1"

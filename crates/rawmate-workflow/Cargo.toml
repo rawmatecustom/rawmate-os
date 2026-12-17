@@ -1,0 +1,9 @@
+[package]
+name = "rawmate-workflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Agent workflow engine: sequential/parallel steps, retries, timeouts, cancellation, persistent state"
+
+[dependencies]

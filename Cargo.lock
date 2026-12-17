@@ -1173,6 +1173,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawmate-matching"
+version = "0.1.0"
+
+[[package]]
 name = "rawmate-memory"
 version = "0.1.0"
 dependencies = [
@@ -1259,6 +1263,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "rawmate-workflow"
+version = "0.1.0"
 
 [[package]]
 name = "redox_syscall"

@@ -1,0 +1,9 @@
+[package]
+name = "rawmate-matching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic matching + explainable scoring for the RawMate directory"
+
+[dependencies]
