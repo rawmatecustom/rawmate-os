@@ -33,8 +33,6 @@ rawmate-events = { path = "crates/rawmate-events" }
 rawmate-tools = { path = "crates/rawmate-tools" }
 rawmate-runtime = { path = "crates/rawmate-runtime" }
 rawmate-network = { path = "crates/rawmate-network" }
-rawmate-workflow = { path = "crates/rawmate-workflow" }
-rawmate-matching = { path = "crates/rawmate-matching" }
 
 anyhow = "1"
 async-trait = "0.1"
