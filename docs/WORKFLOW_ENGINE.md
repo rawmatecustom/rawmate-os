@@ -315,3 +315,57 @@ slice syntax or require the clarifying agent to emit a bounded list.
    `runs` rows? Own rows give better telemetry but complicate
    `workflow_runs.context` assembly. Proposal: own rows, `parent_run_id`
    column on `runs`.
+
+---
+
+## 8. v1 implementation notes (reconciliation)
+
+Implemented in `crates/rawmate-workflow` (crate version 0.1.0). This section
+records the choices taken so the implementation is not silently divergent.
+
+1. **Parallel semantics (§7.1).** `parallel` is a step kind with inline child
+   steps (`"steps": [...]`). Children may not declare `after`; they run
+   concurrently in-task and their outputs are collected into a JSON object
+   keyed by child id. `wait_for`/`join` are rejected at validation time.
+2. **Slice/index syntax (§7.2).** Implemented as a minimal path syntax:
+   `{{steps.x.output.items[0..3]}}` (half-open slice) and `{{...[0]}}`
+   (index) anywhere in a path. A whole-string `{{...}}` preserves the JSON
+   type (arrays/objects/numbers); inside a larger string it interpolates.
+3. **Workflow-in-workflow (§7.3).** Not supported in v1; `agent_run` is the
+   only composition mechanism.
+4. **Workflow location (§7.4).** The engine takes a parsed manifest; directory
+   loading is a CLI concern. `load_manifest_dir` semantics are unchanged, so
+   workflows should live outside `agents/` or get a separate scan.
+5. **Handoff transport (§7.5).** v1 pause/resume is in-process: a `handoff`
+   step pauses the run with status `waiting_handoff` and a `PauseInfo`
+   (step id, prompt, resume_as). `engine.resume(run_id, Some(input))` records
+   the handoff step completed with that input and continues. No CLI prompt is
+   built yet; the CLI can call `resume` with user input. Nested handoffs are
+   rejected.
+6. **Cost accounting (§7.6).** Not implemented; the engine keeps one run row
+   and step attempts, no sub-run rows.
+7. **Timeouts.** Per-step `timeout_secs` (default 300, 0 = none) and a
+   workflow-level `timeout_secs` (or engine default). A workflow timeout
+   finishes the run as `failed` with `error_class = timeout` and records the
+   current step as failed; it does not mark the run `cancelled`.
+8. **Skipped branches.** When a condition does not take a branch, the untaken
+   children are recorded as `skipped` attempts with a `transient`-class error
+   (`step '<id>' not taken by condition '<id>'`) and a null output. They are
+   not retried and do not fail the run.
+9. **Retries.** `retry_on` defaults to the transient classes
+   (`timeout`, `rate_limited`, `transient`). `validation`,
+   `tool_not_declared`, `approval_denied`, and `payment_required` are
+   non-retryable and fail the step immediately. Backoff uses the configured
+   `backoff_ms` list (replicating the last entry) or exponential 500ms *
+   2^(n-1).
+10. **Persistence/resume.** `RunStore` trait with an in-memory implementation
+    and an atomic JSON-file store (temp file + rename; corrupt file is a
+    store error). Every attempt is recorded. `resume` replays completed
+    steps and re-executes from the first incomplete step; conditions
+    re-evaluate their branch on resume. A handoff resume supplies the handoff
+    step output.
+11. **Concurrency/Send.** Parallel branches are polled in-task with
+    `FuturesUnordered`; consequently a run future is not `Send` and must not
+    be `tokio::spawn`ed on a multi-thread runtime (await it directly or use a
+    current-thread runtime). This is a v1 limitation, not a documented
+    requirement.
