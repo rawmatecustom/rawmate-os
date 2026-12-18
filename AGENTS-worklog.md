@@ -323,3 +323,22 @@ wired to the reference server only.
   step projection; a configured-but-keyless provider fails at the model call;
   `--agents-dir` defaults to cwd-relative `agents`; a hard SIGKILL can leave a
   sub-run row `running`.
+
+### Item 20 — review fixes (complete)
+
+- Fixed the OpenCode CLI findings: `validate` no longer hardcodes valid for a
+  bad DAG (it reports an empty order/invalid), `Interrupted` is resumable while
+  cancel refuses it, and run IDs are whitelisted against traversal/Windows/
+  ADS/reserved names. Added unit/e2e coverage. Commit `6de9e67`; 149 tests.
+
+### Item 21 — Phase 11 SDK compatibility/registry (complete)
+
+- Added `crates/rawmate-agent-sdk/tests/compat.rs` with 6 compatibility tests:
+  tool specs/context/errors, approval action/detail recording, event envelope
+  contracts (public/inferred/contact/payload/empty), manifest validation,
+  registry example parsing, and sink ordering.
+- SDK suite: 13 tests (6 compatibility + 3 onboarding + 4 doctests); workspace
+  155 tests, fmt/clippy/release clean. Added `docs/AGENT_SDK.md`,
+  `agents/registry/{README.md,example/agent.json,example/system_prompt.md}`,
+  and a link from `agents/examples/README.md`. No core semantics or existing
+  test assertions changed.

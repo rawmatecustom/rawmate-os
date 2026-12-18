@@ -1,0 +1,12 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/example-registry",
+  "name": "Example Registry Agent",
+  "description": "Minimal third-party agent shown in the local registry layout.",
+  "version": "0.1.0",
+  "side": "shared",
+  "system_prompt_file": "system_prompt.md",
+  "tools": ["echo"],
+  "events_emitted": ["company.discovered"],
+  "approvals": ["send_message"]
+}

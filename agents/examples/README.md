@@ -14,3 +14,6 @@
 snapshot (`[directory] snapshot_path` or `RAWMATE_DIRECTORY_SNAPSHOT`) and
 fail honestly when none is configured — the prompts instruct agents to say
 so rather than fabricate results.
+
+For the SDK/tool/event/approval contract and the local registry layout, see
+`docs/AGENT_SDK.md` and `agents/registry/README.md`.
