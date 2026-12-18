@@ -532,7 +532,7 @@ guess.
 
 ---
 
-## 11. Suggested implementation sequence (not started)
+## 11. Suggested implementation sequence
 
 Each step is a separate, reviewable increment with tests; none changes the
 existing runtime until explicitly approved.
@@ -674,7 +674,7 @@ not treat its output as a business record.
   new tenant-scoped tables with `inferred` flags.
 - [`docs/IMPLEMENTATION_ROADMAP.md`](IMPLEMENTATION_ROADMAP.md) — Phase 8
   commercial tables and the Phase 9 split; Phase 9 owns POs/execution.
-- [`ROADMAP.md`](../ROADMAP.md) — phase status board (Phase 8 not started).
+- [`ROADMAP.md`](../ROADMAP.md) — phase status board (Phase 8 design + mock example, not implemented).
 - [`AGENTS.md`](../AGENTS.md) — manifest, approvals, honesty, offline, and
   event-integrity rules the example follows.
 - [`docs/MANIFEST_SPEC.md`](MANIFEST_SPEC.md) — manifest fields and the
