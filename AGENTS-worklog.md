@@ -246,3 +246,34 @@ wired to the reference server only.
   `Command::output()` calls starved the in-process server. It now uses a
   multi-threaded runtime.
 - Workspace: 46 tests, fmt/clippy/build clean.
+
+### Item 14 — durable workflow engine v1 (complete)
+
+- Implemented `crates/rawmate-workflow` from `docs/WORKFLOW_ENGINE.md`: manifest
+  validation, templates/conditions, sequential/parallel/condition steps,
+  retries with backoff and error-class filtering, per-step/workflow timeouts,
+  cooperative cancellation, persistent attempts/resume, and handoff pause.
+- New modules: `engine.rs`, `manifest.rs`, `store.rs`, `template.rs`,
+  `error.rs`; 13 integration tests plus 1 doctest. Workspace: 116 tests,
+  fmt/clippy/build clean.
+- Kept the engine decoupled from CLI/runtime; CLI commands are the next slice.
+
+### Item 15 — matching/directory ranking facade (complete)
+
+- Moved the matching core into `rawmate-directory/src/matching.rs` so
+  `DirectoryIndex::rank/rank_all/rank_page/rank_semantic` work directly;
+  `rawmate-matching` is now a re-export facade. 14 matching unit tests moved,
+  plus 9 ranking/paging/exclusion/semantic integration tests and 2 facade
+  smoke tests. Workspace: 116 tests, fmt/clippy/build clean.
+- Existing search behavior is unchanged.
+
+### Item 16 — production pivot branch (local, not pushed/applied)
+
+- `procurement-cursor` branch `pivot/agent-infrastructure` with five commits:
+  lint scope/Stripe placeholders, seven Dec 5-16 migrations, the 516-file
+  public-directory/agents pivot, config/Next/middleware/agent hooks, and docs
+  plus the standalone Rust rebuild (`rust/`, target ignored).
+- Gates on the branch: lint 0 errors (4 warnings), `tsc --noEmit` 0, 667 tests
+  pass, `next build` passes.
+- Not pushed (remote URL returns 404/visibility unknown); migrations not applied
+  (no Supabase credentials). `.env.local` and local backups remain untracked.
