@@ -39,3 +39,4 @@ rawmate-matching.workspace = true
 [dev-dependencies]
 axum.workspace = true
 async-trait.workspace = true
+sha2.workspace = true
