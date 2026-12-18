@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use rawmate_config::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -147,6 +148,21 @@ pub fn merge_steps(target: &mut StepMap, source: &StepMap) {
     }
 }
 
+/// Redact a run before it touches disk. The engine keeps unredacted values in
+/// memory so a step can feed a previous output into the next; the durable
+/// store is a persistence boundary and must not retain secrets.
+fn redact_stored_run(stored: &StoredRun) -> Result<StoredRun, StoreError> {
+    let json = serde_json::to_string(stored).map_err(|source| StoreError::Encode {
+        id: stored.run.id.clone(),
+        source,
+    })?;
+    let redacted = redact_secrets(&json);
+    serde_json::from_str(&redacted).map_err(|source| StoreError::Decode {
+        id: stored.run.id.clone(),
+        source,
+    })
+}
+
 // ---------------------------------------------------------------- store trait
 
 #[async_trait::async_trait]
@@ -218,6 +234,21 @@ impl JsonFileStore {
             path: dir.display().to_string(),
             source,
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&dir)
+                .map_err(|source| StoreError::Io {
+                    path: dir.display().to_string(),
+                    source,
+                })?
+                .permissions();
+            perms.set_mode(perms.mode() & !0o077);
+            std::fs::set_permissions(&dir, perms).map_err(|source| StoreError::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
+        }
         Ok(Self {
             dir,
             lock: tokio::sync::Mutex::new(()),
@@ -263,7 +294,8 @@ impl JsonFileStore {
     }
 
     fn write(&self, path: &Path, stored: &StoredRun) -> Result<(), StoreError> {
-        let json = serde_json::to_vec_pretty(stored).map_err(|source| StoreError::Encode {
+        let stored = redact_stored_run(stored)?;
+        let json = serde_json::to_vec_pretty(&stored).map_err(|source| StoreError::Encode {
             id: stored.run.id.clone(),
             source,
         })?;
@@ -272,6 +304,16 @@ impl JsonFileStore {
             path: tmp.display().to_string(),
             source,
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
+                |source| StoreError::Io {
+                    path: tmp.display().to_string(),
+                    source,
+                },
+            )?;
+        }
         std::fs::rename(&tmp, path).map_err(|source| StoreError::Io {
             path: path.display().to_string(),
             source,
@@ -321,5 +363,102 @@ impl RunStore for JsonFileStore {
         entries.sort_by_key(|a| std::cmp::Reverse(a.run.created_at));
         entries.truncate(limit);
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn json_file_store_redacts_secrets_and_restricts_permissions() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-workflow-store-{}-{unique}",
+            std::process::id()
+        ));
+        let store = JsonFileStore::new(&dir).unwrap();
+
+        let manifest: WorkflowManifest = serde_json::from_value(json!({
+            "schema_version": "0.1.0",
+            "id": "test/redact",
+            "steps": [{"id": "s1", "kind": "delay", "duration_secs": 0}]
+        }))
+        .unwrap();
+
+        let now = Utc::now();
+        let run = PersistedRun {
+            id: "run-secret".into(),
+            workflow_id: "test/redact".into(),
+            workflow_version: Some("0.1.0".into()),
+            status: RunStatus::Completed,
+            input: json!({"api_key": "sk-live-test-1234567890"}),
+            context: RunContext {
+                inputs: json!({"api_key": "sk-live-test-1234567890"}),
+                ..Default::default()
+            },
+            current_step: None,
+            error: None,
+            error_class: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            manifest,
+        };
+
+        let mut attempts = BTreeMap::new();
+        attempts.insert(
+            1,
+            StepRecord {
+                step_id: "s1".into(),
+                attempt: 1,
+                status: StepStatus::Completed,
+                output: Some(json!("sk-live-test-1234567890")),
+                error: None,
+                started_at: now,
+                finished_at: Some(now),
+            },
+        );
+        let steps: StepMap = BTreeMap::from([("s1".to_string(), attempts)]);
+        store.save(&run, &steps).await.unwrap();
+
+        let raw = std::fs::read_to_string(store.dir().join("run-secret.json")).unwrap();
+        assert!(!raw.contains("sk-live-test-1234567890"));
+        assert!(raw.contains("[REDACTED]"));
+
+        let loaded = store.load("run-secret").await.unwrap().unwrap();
+        assert!(loaded
+            .run
+            .input
+            .get("api_key")
+            .and_then(|value| value.as_str())
+            .unwrap()
+            .contains("[REDACTED]"));
+        let output = loaded
+            .steps
+            .get("s1")
+            .and_then(|attempts| attempts.get(&1))
+            .and_then(|record| record.output.as_ref())
+            .unwrap();
+        assert!(output.as_str().unwrap().contains("[REDACTED]"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            let file_mode = std::fs::metadata(store.dir().join("run-secret.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o077, 0);
+            assert_eq!(file_mode & 0o077, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
