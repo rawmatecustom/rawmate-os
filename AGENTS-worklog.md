@@ -277,3 +277,28 @@ wired to the reference server only.
   pass, `next build` passes.
 - Not pushed (remote URL returns 404/visibility unknown); migrations not applied
   (no Supabase credentials). `.env.local` and local backups remain untracked.
+
+### Item 17 — workflow/matching CLI commands (complete)
+
+- `rawmate workflow validate/run/status/resume/cancel` with a persistent
+  `JsonFileStore` (`~/.rawmate/workflows` or `--store`), `KEY=VALUE` inputs,
+  handoff pause/resume, deterministic JSON output, and a clear `agent_run`
+  refusal naming the unsupported step/agent.
+- `rawmate matching rank --criteria ... [--snapshot ...] [--limit/--offset/--all]`
+  loads the snapshot via the existing config/env path, uses
+  `DirectoryIndex::rank_all` plus stable slicing, and emits scores/exclusion
+  reasons/evidence.
+- Added 12 workflow unit tests, 6 matching unit tests, and 7 binary e2e tests.
+  Workspace: 136 tests, fmt/clippy/build clean.
+- Limitations: no `AgentRunner`/model provider, so `agent_run` manifests are
+  refused before a run is created; approvals use the engine's deny-all gate;
+  workflow runs live in JSON, not the SQLite memory store; matching slices
+  `rank_all` so excluded companies remain visible with reasons.
+
+### Item 18 — workflow store redaction/permissions (complete)
+
+- `JsonFileStore` redacts the full serialized run (inputs, context, step
+  outputs/errors, manifest) before writing and loads only redacted durable
+  state; the engine keeps unredacted values in memory for execution.
+- On Unix, store directories are 0700 and run files 0600. A regression test
+  covers a secret in both run input and a step output, plus file modes.
