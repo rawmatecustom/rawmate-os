@@ -70,6 +70,45 @@ not configured" error instead of returning empty results. Searches are
 deterministic and read only the snapshot — no companies, prices, or contacts
 are invented.
 
+### Live-directory acceptance harness (Phase 6)
+
+`scripts/live_directory_acceptance.py` is the repeatable acceptance gate for
+`rawmate directory` and the `directory_search` / `company_profile` tools. It
+uses the 30,418-company snapshot plus a local mock HTTP directory server
+(snapshot, SHA-256 sidecar, plain JSON, and 404/500/429/oversize routes). The
+harness downloads the snapshot over HTTP with checksum verification, runs the
+Rust tool-level test against that server, then runs a CLI matrix: search, hard
+filters (country/state/category/company_type), offset pagination at 50- and
+10-row page sizes (cross-page order equality and slice invariants), profile by
+id/slug/domain compared field-for-field against the snapshot, empty results,
+limit clamping, config/plain-JSON paths, and error paths (missing/malformed
+snapshot, missing configuration, missing `--query`).
+
+```sh
+python3 scripts/live_directory_acceptance.py
+# optional: --snapshot PATH, --keep, --skip-build, --verbose
+```
+
+Expected tail:
+
+```
+LIVE-DIRECTORY ACCEPTANCE: PASS (67 Python checks + 55 tool checks, 0 failed)
+```
+
+The harness is offline: it never calls the shared RawMate API, so it is not
+exposed to API 429s. `rawmate directory` is snapshot-file based by design; the
+mock HTTP server is the distribution path that produces the snapshot and
+exercises the directory crate's download/checksum/error handling. The tool
+test also runs standalone:
+
+```sh
+cargo test -p rawmate-cli --test live_directory_tools
+```
+
+The snapshot is `data/directory-snapshot.json.gz` (30,418 companies, generated
+2026-12-15T17:45:28Z; a local, gitignored build artifact). The harness does
+not modify CLI behavior or existing tests.
+
 ## Workflows and matching (local)
 
 `rawmate workflow` runs JSON manifests with the durable engine in
@@ -166,6 +205,7 @@ crates/
   rawmate-tools          # built-in tools
 agents/examples/         # first-party example agents
 docs/                    # specs and authoring guides
+scripts/                 # verification and acceptance harnesses
 rawmate.toml.example     # starter config (cp to rawmate.toml)
 .env.example             # provider keys + RAWMATE_TOKEN (never commit real values)
 ```

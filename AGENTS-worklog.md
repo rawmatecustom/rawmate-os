@@ -374,6 +374,9 @@ wired to the reference server only.
   directory search ranking/filters/pagination/limit clamping, company_profile
   by id/slug/domain, missing keys, and clear "not configured" errors. It passes
   against the 30,418-company snapshot.
+- Added `scripts/live_directory_acceptance.py` (67 Python checks + 55 tool
+  checks, 0 failures) and a README section. Default and `--skip-build` runs
+  pass; the harness is offline and does not change CLI behavior.
 - Added `scripts/verify_runtime.sh` and `docs/DOCKER_VERIFICATION.md`: 30
   checks for init/doctor/stats/offline run/workflow validate-run-resume-cancel/
   cancel/matching/directory, with no Docker build claimed. The script passes
