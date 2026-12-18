@@ -13,7 +13,7 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
 | **1 — Rust foundation** | Cargo workspace, BYOK model adapters (openai-compatible, anthropic, google, ollama, mock), CLI, SQLite memory, CI, Dockerfile | ✅ Done — Docker build and live-provider run not yet verified |
 | **2 — Auth & network identity** | Installation identity, scoped `rmt_` tokens, reference ingest server (`rawmate server`/`token`), sync stamping | 🟡 Partial — reference server has `/api/v1/me`, heartbeat stub, rate limiting, and a persistence seam; production install/revoke endpoints and migrations pending |
 | **3 — Canonical data & events** | Event envelope v0, local queue, `POST /api/v1/events` client contract, `network_events` ingestion server-side | 🟡 Partial — client + validator + migration built; events are redacted at persistence boundaries and run lifecycle events are emitted; server migration unapplied |
-| **4 — Enrichment revenue engine** | Provider-independent enrichment gateway over the existing treg pipeline, agent-facing enrich API, margin ledger | ❌ Not started |
+| **4 — Enrichment revenue engine** | Provider-independent enrichment gateway over the existing treg pipeline, agent-facing enrich API, margin ledger | 🟡 Design + mock prototype (not wired; not production-ready) |
 | **5 — Local agent runtime** | Manifest loader/validator, tool loop, tool + `events_emitted` allowlists, run timeout, approval gates, run persistence | 🟡 Core done; workflow engine v1 + CLI commands implemented (validate/run/status/resume/cancel); `agent_run` executes through the runtime with a mock provider for deterministic tests (missing agent/provider fail with a clear class, never a fake output); approvals are interactive (`--yes` denies all); the JSON store is redacted/0600; snapshot download/hard approval gates pending |
 | **6 — First buyer & supplier agents** | Agent manifests + directory tools (`directory_search`, `company_profile` over local snapshot) | 🟡 Manifests done (`hello-buyer`, `buyer-discovery`, `supplier-discovery`, `demand-analyst`, `supplier-outreach-drafter`); live-directory e2e acceptance not yet met |
 | **7 — Matching & intelligence** | `rawmate-matching` crate: deterministic filters + explainable matches | 🟡 Implemented and wired into `rawmate-directory` (rank/rank_page/rank_semantic, 9 new tests); CLI `matching rank` implemented with paging/exclusions/JSON output |
@@ -43,7 +43,8 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
 agent_run runner + interactive approvals → production pivot branch commits
 (local, unpushed) → apply Supabase migrations to staging/production after a
 backup and verification → issue events:write token → real event sync →
-Phase 3 completes → Phase 4 enrichment gateway → live-provider/directory e2e.
+Phase 3 completes → Phase 4 enrichment design/mock (implementation next)
+→ live-provider/directory e2e.
 ```
 
 ## Cross-cutting

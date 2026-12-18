@@ -342,3 +342,14 @@ wired to the reference server only.
   `agents/registry/{README.md,example/agent.json,example/system_prompt.md}`,
   and a link from `agents/examples/README.md`. No core semantics or existing
   test assertions changed.
+
+### Item 22 — Phase 4 enrichment design/mock (complete)
+
+- Added `docs/PHASE4_ENRICHMENT.md`: gateway architecture, agent-facing API,
+  provider/retry/idempotency model, cost/margin ledger, redaction/privacy,
+  failure taxonomy, and acceptance criteria, grounded in the existing
+  `procurement-cursor/lib/treg` client/orchestrator behavior.
+- Added stdlib-only `scripts/enrichment_mock.py`: baseline job, idempotent
+  replay, transient verification retry, quota partial, and secret redaction.
+  It exits nonzero on assertion failure; it does not call live providers or
+  wire the runtime. ROADMAP Phase 4 now reflects design/mock status.
