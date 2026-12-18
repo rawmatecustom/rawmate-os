@@ -579,6 +579,9 @@ impl WorkflowEngine {
             .load(run_id)
             .await?
             .ok_or_else(|| EngineError::RunNotFound(run_id.to_string()))?;
+        if loaded.run.status == RunStatus::Interrupted {
+            return Ok(false);
+        }
         if loaded.run.status.is_terminal() {
             return Ok(false);
         }

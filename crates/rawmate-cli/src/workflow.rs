@@ -403,14 +403,17 @@ struct ValidateReport {
 }
 
 fn validate_report(manifest: &WorkflowManifest, file: &Path) -> ValidateReport {
-    let order = rawmate_workflow::execution_order(manifest)
-        .map(|indices| {
+    let (execution_order, valid, warnings) = match rawmate_workflow::execution_order(manifest) {
+        Ok(indices) => (
             indices
                 .into_iter()
                 .map(|index| manifest.steps[index].id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect(),
+            true,
+            Vec::new(),
+        ),
+        Err(error) => (Vec::new(), false, vec![format!("execution order: {error}")]),
+    };
 
     let agent_runs: Vec<AgentRunInfo> = manifest
         .steps
@@ -422,11 +425,9 @@ fn validate_report(manifest: &WorkflowManifest, file: &Path) -> ValidateReport {
         })
         .collect();
 
-    let warnings: Vec<String> = Vec::new();
-
     ValidateReport {
         file: file.display().to_string(),
-        valid: true,
+        valid,
         schema_version: manifest.schema_version.clone(),
         id: manifest.id.clone(),
         name: manifest.name.clone(),
@@ -460,7 +461,7 @@ fn validate_report(manifest: &WorkflowManifest, file: &Path) -> ValidateReport {
                 prompt: step.spec.prompt.clone(),
             })
             .collect(),
-        execution_order: order,
+        execution_order,
         timeout_secs: manifest.timeout_secs,
         agent_runs,
         warnings,
@@ -1070,5 +1071,26 @@ mod tests {
 
     fn outcome_pause(outcome: &RunOutcome) -> Option<&rawmate_workflow::PauseInfo> {
         outcome.pause.as_ref()
+    }
+
+    #[test]
+    fn validate_report_flags_cycle_instead_of_hardcoding_valid() {
+        let manifest: WorkflowManifest = serde_json::from_value(json!({
+            "schema_version": "0.1.0",
+            "id": "cycle/unit",
+            "steps": [
+                {"id": "a", "kind": "delay", "duration_secs": 0, "after": ["b"]},
+                {"id": "b", "kind": "delay", "duration_secs": 0, "after": ["a"]}
+            ]
+        }))
+        .unwrap();
+
+        let report = validate_report(&manifest, Path::new("cycle.json"));
+        assert!(!report.valid);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("execution order")));
+        assert!(report.execution_order.is_empty());
     }
 }

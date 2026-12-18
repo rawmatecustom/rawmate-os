@@ -33,13 +33,12 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Completed, failed, and cancelled runs are terminal. `Interrupted` is
+    /// resumable: it means the process stopped, not that the run must restart.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            RunStatus::Completed
-                | RunStatus::Failed
-                | RunStatus::Cancelled
-                | RunStatus::Interrupted
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
         )
     }
 }
@@ -137,6 +136,25 @@ pub struct PersistedRun {
 pub struct StoredRun {
     pub run: PersistedRun,
     pub steps: StepMap,
+}
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "conin1", "conout1", "com1", "com2", "com3", "com4", "com5",
+    "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
+    "lpt9",
+];
+
+/// Run ids are also file names. Allow a conservative set that cannot escape
+/// the store directory or collide with Windows device/ADS syntax.
+fn valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 128
+        && run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && !run_id.starts_with('.')
+        && !run_id.ends_with('.')
+        && !WINDOWS_RESERVED_NAMES.contains(&run_id.to_ascii_lowercase().as_str())
 }
 
 pub fn merge_steps(target: &mut StepMap, source: &StepMap) {
@@ -260,12 +278,7 @@ impl JsonFileStore {
     }
 
     fn path(&self, run_id: &str) -> Result<PathBuf, StoreError> {
-        if run_id.is_empty()
-            || run_id.contains('/')
-            || run_id.contains('\\')
-            || run_id == "."
-            || run_id == ".."
-        {
+        if !valid_run_id(run_id) {
             return Err(StoreError::Io {
                 path: run_id.to_string(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid run id"),
@@ -458,6 +471,37 @@ mod tests {
             assert_eq!(dir_mode & 0o077, 0);
             assert_eq!(file_mode & 0o077, 0);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_is_resumable_and_other_terminal_statuses_are_terminal() {
+        assert!(!RunStatus::Interrupted.is_terminal());
+        assert!(RunStatus::Completed.is_terminal());
+        assert!(RunStatus::Failed.is_terminal());
+        assert!(RunStatus::Cancelled.is_terminal());
+        assert!(!RunStatus::Queued.is_terminal());
+        assert!(!RunStatus::Running.is_terminal());
+        assert!(!RunStatus::WaitingHandoff.is_terminal());
+    }
+
+    #[test]
+    fn json_file_store_rejects_unsafe_run_ids() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-workflow-ids-{}-{unique}",
+            std::process::id()
+        ));
+        let store = JsonFileStore::new(&dir).unwrap();
+
+        for id in ["C:x", "a:b", "nul", "../x", "a/b", "a.b.", "con"] {
+            assert!(store.path(id).is_err(), "accepted unsafe id {id:?}");
+        }
+        assert!(store.path("run-1.2_OK").is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

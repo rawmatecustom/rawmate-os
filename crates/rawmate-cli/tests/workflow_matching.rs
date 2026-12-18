@@ -916,3 +916,23 @@ fn workflow_status_reports_unknown_run_and_missing_inputs_clearly() {
     assert!(String::from_utf8_lossy(&resume_without_input.stderr)
         .contains("paused at handoff step 'ask'"));
 }
+
+#[test]
+fn workflow_validate_reports_cyclic_dag_invalid() {
+    let fx = Fixture::new("cycle");
+    let manifest = fx.file(
+        "cycle.json",
+        r#"{
+          "schema_version": "0.1.0",
+          "id": "e2e/cycle",
+          "steps": [
+            {"id": "a", "kind": "delay", "duration_secs": 0, "after": ["b"]},
+            {"id": "b", "kind": "delay", "duration_secs": 0, "after": ["a"]}
+          ]
+        }"#,
+    );
+
+    let output = fx.run(&["workflow", "validate", manifest.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cycle"));
+}
