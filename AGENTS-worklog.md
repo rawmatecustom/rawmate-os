@@ -366,3 +366,28 @@ wired to the reference server only.
 - Added an SDK manifest-validation test; SDK suite is 14 tests (7 compatibility
   + 3 onboarding + 4 doctests), workspace 156 tests. No core semantics or
   existing assertions changed.
+
+### Item 24 — Phase 6 live-directory harness and runtime verification (complete)
+
+- Added `crates/rawmate-cli/tests/live_directory_tools.rs`: 55 checks covering
+  snapshot download/SHA-256 sidecar, 404/500/429/oversize/checksum failures,
+  directory search ranking/filters/pagination/limit clamping, company_profile
+  by id/slug/domain, missing keys, and clear "not configured" errors. It passes
+  against the 30,418-company snapshot.
+- Added `scripts/verify_runtime.sh` and `docs/DOCKER_VERIFICATION.md`: 30
+  checks for init/doctor/stats/offline run/workflow validate-run-resume-cancel/
+  cancel/matching/directory, with no Docker build claimed. The script passes
+  30/30; findings (unknown tools pass structural validate, doctor strictness,
+  bare-ID status/cancel, cancelled handoff labeling) are documented.
+- Added the `sha2` dev-dependency needed by the download checksum test. No
+  command behavior changes.
+
+### Item 25 — Phase 8/10 design/mock examples (complete)
+
+- Added `docs/PHASE8_COMMERCIAL.md` and
+  `agents/examples/commercial-workflow/`, plus
+  `docs/PHASE10_INTELLIGENCE.md` and
+  `agents/examples/phase10-intelligence/`; both are design-only, prompt-level
+  mocks with approval/redaction/suppression gates and explicit non-claims.
+- Added SDK manifest-validation tests for both; no core semantics or existing
+  assertions changed.

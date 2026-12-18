@@ -1,0 +1,94 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/commercial-workflow",
+  "name": "Commercial Workflow Mock",
+  "description": "Mock Phase 8 example: drafts a requirement/RFQ/negotiation flow, marks approval and redaction gates, and emits private events. Illustrative only; no persistence, authorization enforcement, state-machine validation, or supplier/market data.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": {
+    "provider": "mock"
+  },
+  "tools": [
+    "echo",
+    "emit_event",
+    "request_approval"
+  ],
+  "permissions": [],
+  "events_emitted": [
+    "requirement.drafted",
+    "requirement.specified",
+    "requirement.released",
+    "requirement.withdrawn",
+    "requirement.expired",
+    "rfq.drafted",
+    "rfq.published",
+    "rfq.closed",
+    "rfq.evaluated",
+    "rfq.awarded",
+    "rfq.cancelled",
+    "rfq.expired",
+    "rfq.withdrawn",
+    "quotation.drafted",
+    "quotation.submitted",
+    "quotation.received",
+    "quotation.reviewed",
+    "quotation.accepted",
+    "quotation.rejected",
+    "quotation.expired",
+    "quotation.superseded",
+    "quotation.withdrawn",
+    "negotiation.session_opened",
+    "negotiation.round_proposed",
+    "negotiation.round_approved",
+    "negotiation.round_rejected",
+    "negotiation.round_agreed",
+    "negotiation.concluded_agreed",
+    "negotiation.concluded_failed",
+    "negotiation.expired",
+    "negotiation.abandoned",
+    "price_observation.recorded",
+    "award.pending_approval",
+    "award.approved",
+    "award.rejected",
+    "award.handoff_requested",
+    "approval.requested",
+    "approval.approved",
+    "approval.denied"
+  ],
+  "approvals": [
+    "release_requirement",
+    "publish_rfq",
+    "negotiate_outside_mandate",
+    "accept_quotation",
+    "award_supplier",
+    "contact_supplier",
+    "create_po_handoff"
+  ],
+  "inputs": {
+    "message": {
+      "type": "string",
+      "description": "The user's commercial scenario, including known facts (need, quantities, UOM, budget policy, supplier/quotation facts, dates, and approval limits). Missing facts should be reported as unknown."
+    }
+  },
+  "outputs": {
+    "answer": {
+      "type": "string",
+      "description": "A concise state-flow walkthrough with draft/commit boundaries, approval gates, redaction checks, unknowns, and the next human action."
+    },
+    "state_flow": {
+      "type": "string",
+      "description": "Table rows in the form Stage | From → To | Trigger / actor | Approval | Event."
+    },
+    "draft_vs_commit": {
+      "type": "string",
+      "description": "Which objects are drafts and which would require human approval to commit."
+    },
+    "approval_gates": {
+      "type": "string",
+      "description": "Each gate, illustrative threshold or user policy, and the denial path."
+    }
+  }
+}

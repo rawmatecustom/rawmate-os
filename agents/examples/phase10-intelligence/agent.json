@@ -1,0 +1,37 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/phase10-intelligence",
+  "name": "Phase 10 Intelligence Mock",
+  "description": "Mock Phase 10 design-review example: answers permissioned aggregate queries from a synthetic fixture, reports suppression/insufficient data honestly, and refuses raw or tenant-level data. Illustrative only; no network, persistence, authorization enforcement, or DP calibration.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": {
+    "provider": "mock"
+  },
+  "tools": [
+    "echo",
+    "uuid"
+  ],
+  "permissions": [],
+  "events_emitted": [],
+  "approvals": [],
+  "inputs": {
+    "message": {
+      "type": "string",
+      "description": "A design-review question about demand, response, or price-band aggregates, using the mock fixture. May ask for a coarse alternative or may ask for raw data (which must be refused)."
+    }
+  },
+  "outputs": {
+    "answer": {
+      "type": "string",
+      "description": "A concise MOCK-labeled answer with the release status, result/band, counts or coarse counts, limitations, and a legitimate next step."
+    },
+    "intel_result": {
+      "type": "object",
+      "description": "Structured mirror of the mock release: status, bucket, result or null, n_tenants/n_records or coarse buckets, suppressed/reason, epsilon_used, methodology_version, limitations."
+    }
+  }
+}

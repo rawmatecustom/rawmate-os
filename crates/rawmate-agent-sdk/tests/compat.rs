@@ -353,6 +353,30 @@ fn orders_fulfilment_mock_manifest_is_valid() {
     assert!(manifest.approvals.contains(&"spend_money".into()));
 }
 
+#[test]
+fn commercial_workflow_mock_manifest_is_valid() {
+    let manifest = AgentManifest::parse(include_str!(
+        "../../../agents/examples/commercial-workflow/agent.json"
+    ))
+    .unwrap();
+    assert_eq!(manifest.id, "rawmate/commercial-workflow");
+    assert_eq!(manifest.side, "buyer");
+    assert!(manifest.tools.contains(&"emit_event".into()));
+    assert!(manifest.approvals.contains(&"award_supplier".into()));
+}
+
+#[test]
+fn phase10_intelligence_mock_manifest_is_valid() {
+    let manifest = AgentManifest::parse(include_str!(
+        "../../../agents/examples/phase10-intelligence/agent.json"
+    ))
+    .unwrap();
+    assert_eq!(manifest.id, "rawmate/phase10-intelligence");
+    assert_eq!(manifest.side, "buyer");
+    assert!(manifest.tools.contains(&"uuid".into()));
+    assert!(manifest.events_emitted.is_empty());
+}
+
 #[tokio::test]
 async fn collecting_sink_preserves_emission_order() {
     let sink = Arc::new(CollectingSink::default());

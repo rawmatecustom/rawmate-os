@@ -15,12 +15,12 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
 | **3 — Canonical data & events** | Event envelope v0, local queue, `POST /api/v1/events` client contract, `network_events` ingestion server-side | 🟡 Partial — client + validator + migration built; events are redacted at persistence boundaries and run lifecycle events are emitted; server migration unapplied |
 | **4 — Enrichment revenue engine** | Provider-independent enrichment gateway over the existing treg pipeline, agent-facing enrich API, margin ledger | 🟡 Design + mock prototype (not wired; not production-ready) |
 | **5 — Local agent runtime** | Manifest loader/validator, tool loop, tool + `events_emitted` allowlists, run timeout, approval gates, run persistence | 🟡 Core done; workflow engine v1 + CLI commands implemented (validate/run/status/resume/cancel); `agent_run` executes through the runtime with a mock provider for deterministic tests (missing agent/provider fail with a clear class, never a fake output); approvals are interactive (`--yes` denies all); the JSON store is redacted/0600; snapshot download/hard approval gates pending |
-| **6 — First buyer & supplier agents** | Agent manifests + directory tools (`directory_search`, `company_profile` over local snapshot) | 🟡 Manifests done (`hello-buyer`, `buyer-discovery`, `supplier-discovery`, `demand-analyst`, `supplier-outreach-drafter`); live-directory e2e acceptance not yet met |
+| **6 — First buyer & supplier agents** | Agent manifests + directory tools (`directory_search`, `company_profile` over local snapshot) | 🟡 Manifests done (five original agents); live-directory acceptance harness added (55 tool/download checks plus a 30-check runtime script); production/live-provider e2e not met |
 | **7 — Matching & intelligence** | `rawmate-matching` crate: deterministic filters + explainable matches | 🟡 Implemented and wired into `rawmate-directory` (rank/rank_page/rank_semantic, 9 new tests); CLI `matching rank` implemented with paging/exclusions/JSON output |
-| **8 — Commercial workflows** | Agent-native requirements/RFQ/quotation/negotiation tables; humans approve, agents draft | ❌ Not started |
+| **8 — Commercial workflows** | Agent-native requirements/RFQ/quotation/negotiation tables; humans approve, agents draft | 🟡 Design + mock example (prompt-level, not implemented) |
 | **9 — Order & fulfilment** | POs, samples, production/shipment tracking, supplier performance | 🟡 Design + mock example (prompt-level, not implemented) |
-| **10 — Shared intelligence network** | Permissioned aggregation: demand patterns, response times, price bands | ❌ Not started |
-| **11 — Community ecosystem** | Public agent registry, SDK polish, examples, compatibility tests | ❌ Not started |
+| **10 — Shared intelligence network** | Permissioned aggregation: demand patterns, response times, price bands | 🟡 Design + mock example (prompt-level, not implemented) |
+| **11 — Community ecosystem** | Public agent registry, SDK polish, examples, compatibility tests | 🟡 SDK compat/registry/examples added (14 SDK tests before Phase 8/10 manifest tests); public marketplace not started |
 
 ## Fleet integration (2026-12-18)
 
