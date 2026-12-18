@@ -7,6 +7,7 @@
 | `rawmate/supplier-discovery` | supplier | Capability/ICP elicitation with clarifying questions; emits `capability.observed` / `company.discovered` (private) from supplier-stated facts only. |
 | `rawmate/demand-analyst` | buyer | Turns a vague purchasing need into a structured demand brief; emits `demand.created` (private, `inferred` when the brief is a model interpretation) grounded in directory data. |
 | `rawmate/supplier-outreach-drafter` | supplier | Drafts outreach/quote-response messages for human review only — never sends; approvals-gated, private events only. |
+| `rawmate/orders-fulfilment` | buyer | Mock Phase 9 sample-to-invoice state-flow walkthrough with approval gates; prompt-level only, no persistence or enforcement (see `docs/PHASE9_ORDERS.md`). |
 
 `hello-buyer` uses only built-in tools (`echo`, `uuid`, `emit_event`,
 `request_approval`). The discovery/analyst/drafter examples also use

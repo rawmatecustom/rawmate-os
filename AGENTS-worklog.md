@@ -353,3 +353,16 @@ wired to the reference server only.
   replay, transient verification retry, quota partial, and secret redaction.
   It exits nonzero on assertion failure; it does not call live providers or
   wire the runtime. ROADMAP Phase 4 now reflects design/mock status.
+
+### Item 23 — Phase 9 orders/fulfilment design/mock (complete)
+
+- Integrated the failed subagent's outputs: a design-only `docs/PHASE9_ORDERS.md`
+  covering samples, POs, production/shipment states, supplier performance,
+  approvals, reconciliation, transitions, and acceptance criteria.
+- Added `agents/examples/orders-fulfilment/` agent manifest/prompt: a prompt-level
+  mock that walks sample → PO → production → shipment → reconciliation and marks
+  approval gates; it explicitly has no persistence/authorization/state-machine
+  enforcement.
+- Added an SDK manifest-validation test; SDK suite is 14 tests (7 compatibility
+  + 3 onboarding + 4 doctests), workspace 156 tests. No core semantics or
+  existing assertions changed.

@@ -341,6 +341,18 @@ fn registry_example_manifest_is_valid() {
     assert_eq!(manifest.side, "shared");
 }
 
+#[test]
+fn orders_fulfilment_mock_manifest_is_valid() {
+    let manifest = AgentManifest::parse(include_str!(
+        "../../../agents/examples/orders-fulfilment/agent.json"
+    ))
+    .unwrap();
+    assert_eq!(manifest.id, "rawmate/orders-fulfilment");
+    assert_eq!(manifest.side, "buyer");
+    assert!(manifest.tools.contains(&"echo".into()));
+    assert!(manifest.approvals.contains(&"spend_money".into()));
+}
+
 #[tokio::test]
 async fn collecting_sink_preserves_emission_order() {
     let sink = Arc::new(CollectingSink::default());

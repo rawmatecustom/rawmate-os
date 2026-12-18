@@ -18,7 +18,7 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
 | **6 — First buyer & supplier agents** | Agent manifests + directory tools (`directory_search`, `company_profile` over local snapshot) | 🟡 Manifests done (`hello-buyer`, `buyer-discovery`, `supplier-discovery`, `demand-analyst`, `supplier-outreach-drafter`); live-directory e2e acceptance not yet met |
 | **7 — Matching & intelligence** | `rawmate-matching` crate: deterministic filters + explainable matches | 🟡 Implemented and wired into `rawmate-directory` (rank/rank_page/rank_semantic, 9 new tests); CLI `matching rank` implemented with paging/exclusions/JSON output |
 | **8 — Commercial workflows** | Agent-native requirements/RFQ/quotation/negotiation tables; humans approve, agents draft | ❌ Not started |
-| **9 — Order & fulfilment** | POs, samples, production/shipment tracking, supplier performance | ❌ Not started |
+| **9 — Order & fulfilment** | POs, samples, production/shipment tracking, supplier performance | 🟡 Design + mock example (prompt-level, not implemented) |
 | **10 — Shared intelligence network** | Permissioned aggregation: demand patterns, response times, price bands | ❌ Not started |
 | **11 — Community ecosystem** | Public agent registry, SDK polish, examples, compatibility tests | ❌ Not started |
 

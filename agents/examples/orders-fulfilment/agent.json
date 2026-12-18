@@ -1,0 +1,89 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/orders-fulfilment",
+  "name": "Orders & Fulfilment Mock",
+  "description": "Mock Phase 9 example: walks a sample-to-invoice state flow and marks approval gates. Illustrative only; no persistence, authorization enforcement, or state-machine validation.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": {
+    "provider": "mock"
+  },
+  "tools": [
+    "echo",
+    "emit_event",
+    "request_approval"
+  ],
+  "permissions": [],
+  "events_emitted": [
+    "sample.requested",
+    "sample.quoted",
+    "sample.approved",
+    "sample.rejected",
+    "sample.shipped",
+    "sample.in_transit",
+    "sample.received",
+    "sample.inspected",
+    "sample.replacement_requested",
+    "sample.closed",
+    "sample.cancelled",
+    "po.submitted",
+    "po.acknowledged",
+    "po.in_fulfilment",
+    "po.partially_received",
+    "po.received",
+    "po.on_hold",
+    "po.disputed",
+    "po.amended",
+    "po.closed",
+    "po.cancelled",
+    "production.released",
+    "production.started",
+    "production.qc_pending",
+    "production.qc_released",
+    "production.qc_hold",
+    "production.completed",
+    "production.on_hold",
+    "production.cancelled",
+    "shipment.created",
+    "shipment.dispatched",
+    "shipment.in_transit",
+    "shipment.delivered",
+    "shipment.confirmed",
+    "shipment.closed",
+    "shipment.cancelled",
+    "shipment.damaged",
+    "shipment.lost",
+    "reconciliation.invoice_received",
+    "reconciliation.matched",
+    "reconciliation.variance_found",
+    "reconciliation.resolved",
+    "reconciliation.closed",
+    "reconciliation.duplicate_rejected",
+    "approval.requested",
+    "approval.approved",
+    "approval.denied"
+  ],
+  "approvals": [
+    "spend_money",
+    "commit_to_terms"
+  ],
+  "inputs": {
+    "message": {
+      "type": "string",
+      "description": "The user's order/fulfilment scenario, including any known facts, quantities, prices, dates, and approval policy."
+    }
+  },
+  "outputs": {
+    "answer": {
+      "type": "string",
+      "description": "A concise state-flow walkthrough with approval gates and unknowns."
+    },
+    "state_flow": {
+      "type": "string",
+      "description": "Table rows in the form Stage | From → To | Trigger/actor | Approval | Event."
+    }
+  }
+}
