@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Deterministic matching core (hard filters, soft scoring, ranking).
+///
+/// Owned by this crate so [`DirectoryIndex`] can expose ranking directly;
+/// `rawmate-matching` re-exports these items as a compatibility facade.
+pub mod matching;
+
+pub use matching::{
+    match_company, parse_criteria_json, rank, rank_all, rank_index, rank_semantic, CriterionKind,
+    CriterionResult, CriterionStatus, Evidence, MatchCriteria, MatchError, MatchProvenance,
+    MatchResult, RankedPage, ScoreWeights, SemanticStage,
+};
+
 /// Top-level snapshot envelope. `reviews` and `catalogue` are intentionally
 /// ignored: this slice only needs the company read model.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -221,6 +233,56 @@ impl DirectoryIndex {
                         .unwrap_or(false)
                 })
             })
+    }
+}
+
+impl DirectoryIndex {
+    /// Iterate every company in the snapshot, in snapshot order.
+    pub fn companies(&self) -> impl Iterator<Item = &Company> + '_ {
+        self.companies.iter()
+    }
+
+    /// Rank every company against `criteria`, dropping hard-filtered
+    /// candidates. Ordering is deterministic: score desc, then company name
+    /// asc (case-insensitive); remaining ties keep snapshot order.
+    ///
+    /// Each result carries its soft-criterion explanations
+    /// ([`MatchResult::criteria`]) and, when hard-filtered, an empty score
+    /// plus [`MatchResult::exclusion_reasons`] — excluded companies are
+    /// omitted here; use [`DirectoryIndex::rank_all`] to see them.
+    pub fn rank(&self, criteria: &MatchCriteria) -> Vec<MatchResult> {
+        rank(criteria, self.companies())
+    }
+
+    /// Like [`DirectoryIndex::rank`] but keeps hard-filtered companies
+    /// (score 0.0, with exclusion reasons) at the end for debugging.
+    pub fn rank_all(&self, criteria: &MatchCriteria) -> Vec<MatchResult> {
+        rank_all(criteria, self.companies())
+    }
+
+    /// A deterministic page of the ranking.
+    ///
+    /// The full ranking is computed first and then sliced, so pages are stable:
+    /// concatenating pages 0..n in order reproduces [`DirectoryIndex::rank`]
+    /// exactly, with no duplicates or gaps. `offset` is 0-based; `limit == 0`
+    /// means "everything from `offset` onward". `total` counts non-excluded
+    /// matches, so paging stops when `offset + len == total`.
+    ///
+    /// Cost is O(n log n) per call (the full ranking is built per page).
+    pub fn rank_page(&self, criteria: &MatchCriteria, limit: usize, offset: usize) -> RankedPage {
+        RankedPage::new(&self.rank(criteria), limit, offset)
+    }
+
+    /// Rank every eligible company, then pass each result through an optional
+    /// [`SemanticStage`] (e.g. embedding similarity). Excluded companies never
+    /// reach the stage and are omitted from the output. Ordering remains
+    /// deterministic (score desc, then name asc).
+    pub fn rank_semantic<S: SemanticStage>(
+        &self,
+        criteria: &MatchCriteria,
+        stage: &S,
+    ) -> Vec<MatchResult> {
+        rank_semantic(criteria, self.companies(), stage)
     }
 }
 
