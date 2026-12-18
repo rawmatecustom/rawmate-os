@@ -11,7 +11,7 @@
 //! piped into `jq`/scripts):
 //!
 //! * `validate` — the resolved manifest (steps, inputs, execution order) plus
-//!   warnings (e.g. `agent_run` steps this CLI build cannot execute).
+//!   warnings (manifest-level only; `agent_run` steps are supported).
 //! * `run` — the final [`RunOutcome`] mapped to a summary: status, per-step
 //!   outputs, and on failure the failing step id + error class. Exit codes:
 //!   0 completed/paused, 2 failed, 1 usage/manifest/store error.
@@ -21,24 +21,35 @@
 //! * `cancel` — requests cooperative cancellation and reports the resulting
 //!   status.
 //!
-//! `agent_run` steps are refused with a clear error naming the step: this CLI
-//! build wires no model/agent runner, and fabricating an output would make
-//! the run look successful when it was not.
+//! `agent_run` steps are executed through
+//! [`crate::agent_runner::WorkflowAgentRunner`], which resolves the agent
+//! (manifest path or registered id) and runs it with the configured model
+//! provider (or the offline `mock` provider for tests/dev). A step whose agent
+//! or provider cannot be resolved fails the run with a clear error class —
+//! the CLI never fabricates an agent output.
+//!
+//! Steps with `requires_approval` are gated by an interactive prompt showing
+//! the action/detail; `--yes` denies all approvals. A denied step fails the run
+//! with `approval_denied` and is not retried.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use rawmate_agent_sdk::{ApprovalGate, Tool};
 use rawmate_config::Config;
+use rawmate_runtime::{CliApprovalGate, DenyAllApprovals};
+use rawmate_tools::default_tools;
 use rawmate_workflow::store::{JsonFileStore, RunStore, StepStatus, StoredRun};
 use rawmate_workflow::{
-    EngineBuilder, ResumeAs, RunOutcome, RunStatus, SdkToolInvoker, Step, StepKind, ToolInvoker,
-    WorkflowEngine, WorkflowManifest,
+    AgentRunner, EngineBuilder, ResumeAs, RunOutcome, RunStatus, SdkToolInvoker, StepKind,
+    ToolInvoker, WorkflowEngine, WorkflowManifest,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use super::agent_runner::WorkflowAgentRunner;
 use super::load_directory_index;
 
 /// Default parent directory for run stores: `~/.rawmate/workflows`.
@@ -163,67 +174,35 @@ pub fn load_manifest(path: &Path) -> Result<WorkflowManifest> {
     WorkflowManifest::parse(&text).map_err(|error| anyhow!("{} ({})", error, path.display()))
 }
 
-/// First `agent_run` step in the manifest (including nested parallel/condition
-/// branches), if any.
-pub fn find_agent_run_step(manifest: &WorkflowManifest) -> Option<&Step> {
-    fn walk<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<&'a Step> {
-        for step in steps {
-            if step.kind() == StepKind::AgentRun {
-                return Some(step);
-            }
-            match step.kind() {
-                StepKind::Parallel => {
-                    if let Some(children) = step.spec.steps.as_deref() {
-                        if let Some(found) = walk(children) {
-                            return Some(found);
-                        }
-                    }
-                }
-                StepKind::Condition => {
-                    let mut inline: Vec<&Step> = step
-                        .spec
-                        .then
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter_map(|reference| reference.inline())
-                        .collect();
-                    inline.extend(
-                        step.spec
-                            .else_
-                            .as_deref()
-                            .unwrap_or(&[])
-                            .iter()
-                            .filter_map(|reference| reference.inline()),
-                    );
-                    if let Some(found) = walk(inline) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-    walk(&manifest.steps)
+// ---------------------------------------------------------------- engine
+
+/// Options threaded from the CLI into workflow commands.
+pub struct WorkflowOptions {
+    /// `--yes`: deny all approvals instead of prompting.
+    pub deny_all_approvals: bool,
+    /// Directory searched for agent manifests by id (default `agents`).
+    pub agents_dir: PathBuf,
 }
 
-/// Refuse to run manifests containing `agent_run`: no agent runner is wired
-/// into this CLI build, and a fake success would be worse than a clear error.
-pub fn ensure_agent_run_runnable(manifest: &WorkflowManifest) -> Result<()> {
-    let Some(step) = find_agent_run_step(manifest) else {
-        return Ok(());
-    };
-    let agent = step.spec.agent.as_deref().unwrap_or("<unnamed>");
-    Err(anyhow!(
-        "workflow '{}' uses agent_run step '{}' (agent '{agent}'), but this rawmate CLI build has no agent runner wired; refusing to fabricate an output\n\
-         fix: run the agent directly (`rawmate run --agent <agent.json> \"...\"`) or wire an AgentRunner into the CLI before running this workflow",
-        manifest.id,
-        step.id
+fn approval_gate(deny_all: bool) -> Arc<dyn ApprovalGate> {
+    if deny_all {
+        Arc::new(DenyAllApprovals)
+    } else {
+        Arc::new(CliApprovalGate)
+    }
+}
+
+/// Build the tool set shared by the workflow engine and agent sub-runs so an
+/// agent sees the same registry (echo, directory, http, emit, approval) as the
+/// workflow itself.
+fn tools_for(cfg: &Config) -> Result<Vec<Arc<dyn Tool>>> {
+    let directory = load_directory_best_effort(cfg);
+    Ok(default_tools(
+        None,
+        directory,
+        cfg.network.http_allow_hosts.clone(),
     ))
 }
-
-// ---------------------------------------------------------------- engine
 
 fn wire_tools(
     store: Arc<dyn RunStore>,
@@ -238,18 +217,52 @@ fn wire_tools(
         .map_err(|error| anyhow!("cannot build workflow engine: {error}"))
 }
 
+fn build_engine(
+    store: Arc<dyn RunStore>,
+    tools: Vec<Arc<dyn Tool>>,
+    runner: Arc<dyn AgentRunner>,
+    approvals: Arc<dyn ApprovalGate>,
+) -> Result<WorkflowEngine> {
+    let invokers: Vec<Arc<dyn ToolInvoker>> = tools
+        .into_iter()
+        .map(|tool| Arc::new(SdkToolInvoker::new(tool)) as Arc<dyn ToolInvoker>)
+        .collect();
+    let mut builder: EngineBuilder = WorkflowEngine::builder().store(store);
+    for invoker in invokers {
+        builder = builder.tool_invoker(invoker);
+    }
+    builder
+        .agent_runner(runner)
+        .approvals(approvals)
+        .build()
+        .map_err(|error| anyhow!("cannot build workflow engine: {error}"))
+}
+
+/// Engine for commands that never execute steps (e.g. `cancel`).
 fn engine_with_store(store: Arc<dyn RunStore>) -> Result<WorkflowEngine> {
     wire_tools(store, Vec::new())
 }
 
-fn build_engine(cfg: &Config, store: Arc<dyn RunStore>) -> Result<WorkflowEngine> {
-    let directory = load_directory_best_effort(cfg);
-    let tools = rawmate_tools::default_tools(None, directory, cfg.network.http_allow_hosts.clone());
-    let invokers = tools
-        .into_iter()
-        .map(|tool| Arc::new(SdkToolInvoker::new(tool)) as Arc<dyn ToolInvoker>)
-        .collect();
-    wire_tools(store, invokers)
+/// Build an engine wired with the CLI's agent runner and approval gate.
+///
+/// The engine and agent sub-runs share one tool registry and one memory DB, so
+/// a workflow and its agents see the same tools and a single audit trail.
+fn build_workflow_engine(
+    cfg: &Config,
+    store: Arc<dyn RunStore>,
+    options: &WorkflowOptions,
+) -> Result<WorkflowEngine> {
+    let memory = super::open_memory(cfg)?;
+    let tools = tools_for(cfg)?;
+    let approvals = approval_gate(options.deny_all_approvals);
+    let runner = Arc::new(WorkflowAgentRunner::new(
+        memory.clone(),
+        cfg.clone(),
+        tools.clone(),
+        approvals.clone(),
+        options.agents_dir.clone(),
+    ));
+    build_engine(store, tools, runner, approvals)
 }
 
 /// Load the configured snapshot when one is configured, but never let a
@@ -409,13 +422,7 @@ fn validate_report(manifest: &WorkflowManifest, file: &Path) -> ValidateReport {
         })
         .collect();
 
-    let mut warnings = Vec::new();
-    for info in &agent_runs {
-        warnings.push(format!(
-            "agent_run step '{}' (agent '{}') is not executed by this CLI build (no agent runner wired); `rawmate workflow run` will refuse it",
-            info.step_id, info.agent
-        ));
-    }
+    let warnings: Vec<String> = Vec::new();
 
     ValidateReport {
         file: file.display().to_string(),
@@ -474,12 +481,12 @@ async fn cmd_workflow_run(
     file: &Path,
     inputs: &[String],
     store: Option<&Path>,
+    options: &WorkflowOptions,
 ) -> Result<()> {
     let manifest = load_manifest(file)?;
-    ensure_agent_run_runnable(&manifest)?;
     let input = build_inputs(inputs, &manifest)?;
     let handle = StoreHandle::open(store)?;
-    let engine = build_engine(cfg, handle.inner.clone())?;
+    let engine = build_workflow_engine(cfg, handle.inner.clone(), options)?;
     let outcome = engine.run_manifest(&manifest, input).await?;
     let mut summary = summarize(&manifest, outcome);
     if summary.status == "paused" {
@@ -594,6 +601,7 @@ async fn cmd_workflow_resume(
     run_id: &str,
     inputs: &[String],
     store: Option<&Path>,
+    options: &WorkflowOptions,
 ) -> Result<()> {
     let handle = StoreHandle::open(store)?;
     let stored = handle.inner.load(run_id).await?.ok_or_else(|| {
@@ -613,7 +621,7 @@ async fn cmd_workflow_resume(
         ));
     }
     let input = build_handoff_inputs(inputs)?;
-    let engine = build_engine(cfg, handle.inner.clone())?;
+    let engine = build_workflow_engine(cfg, handle.inner.clone(), options)?;
     let outcome = engine.resume(run_id, Some(input)).await?;
     let mut summary = summarize(&stored.run.manifest, outcome);
     if summary.status == "paused" {
@@ -659,11 +667,15 @@ async fn cmd_workflow_cancel(run_id: &str, store: Option<&Path>) -> Result<()> {
 
 // ---------------------------------------------------------------- dispatch
 
-pub async fn run_command(cfg: &Config, action: WorkflowAction) -> Result<()> {
+pub async fn run_command(
+    cfg: &Config,
+    action: WorkflowAction,
+    options: WorkflowOptions,
+) -> Result<()> {
     match action {
         WorkflowAction::Validate { file } => cmd_workflow_validate(&file),
         WorkflowAction::Run { file, input, store } => {
-            cmd_workflow_run(cfg, &file, &input, store.as_deref()).await
+            cmd_workflow_run(cfg, &file, &input, store.as_deref(), &options).await
         }
         WorkflowAction::Status { run_id, store } => {
             cmd_workflow_status(&run_id, store.as_deref()).await
@@ -672,7 +684,7 @@ pub async fn run_command(cfg: &Config, action: WorkflowAction) -> Result<()> {
             run_id,
             input,
             store,
-        } => cmd_workflow_resume(cfg, &run_id, &input, store.as_deref()).await,
+        } => cmd_workflow_resume(cfg, &run_id, &input, store.as_deref(), &options).await,
         WorkflowAction::Cancel { run_id, store } => {
             cmd_workflow_cancel(&run_id, store.as_deref()).await
         }
@@ -735,7 +747,10 @@ pub enum WorkflowAction {
 mod tests {
     use super::*;
     use rawmate_agent_sdk::{Tool, ToolContext, ToolError};
+    use rawmate_memory::Memory;
+    use rawmate_workflow::{AgentRunRequest, AgentRunnerError};
     use serde_json::json;
+    use tokio_util::sync::CancellationToken;
 
     struct FnTool {
         name: &'static str,
@@ -837,42 +852,162 @@ mod tests {
         assert_eq!(object.get("flag"), Some(&json!("true")));
     }
 
-    #[test]
-    fn agent_run_detection_is_nested() {
-        let manifest = manifest(json!({
+    #[tokio::test(flavor = "current_thread")]
+    async fn engine_without_runner_refuses_agent_run() {
+        let dir = temp_dir("no-runner");
+        let store = Arc::new(JsonFileStore::new(&dir).unwrap());
+        let wf = manifest(json!({
             "schema_version": "0.1.0",
-            "id": "test/nested-agent",
+            "id": "test/no-runner",
             "steps": [
-                {
-                    "id": "parallel",
-                    "kind": "parallel",
-                    "steps": [
-                        { "id": "work", "kind": "tool_call", "tool": "echo", "args": { "text": "x" } },
-                        { "id": "think", "kind": "agent_run", "agent": "buyer", "input": { "message": "hi" } }
-                    ]
-                }
+                { "id": "think", "kind": "agent_run", "agent": "missing", "input": { "message": "hi" } }
             ]
         }));
-        let step = find_agent_run_step(&manifest).expect("nested agent_run found");
-        assert_eq!(step.id, "think");
-        let error = ensure_agent_run_runnable(&manifest)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("'think'"), "{error}");
-        assert!(error.contains("agent_run"), "{error}");
+        // The engine refuses to execute an agent run without a runner. The CLI
+        // always wires one; this pins the contract that a missing runner can
+        // never produce a fake success.
+        let error = engine_with_store(store)
+            .expect("engine builds")
+            .run_manifest(&wf, json!({}))
+            .await
+            .expect_err("agent run without a runner must fail");
+        assert!(error.to_string().contains("no agent runner"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn agent_run_detection_ignores_tool_only_manifests() {
-        let manifest = manifest(json!({
-            "schema_version": "0.1.0",
-            "id": "test/tools-only",
-            "steps": [
-                { "id": "s", "kind": "tool_call", "tool": "echo", "args": { "text": "x" } }
-            ]
-        }));
-        assert!(find_agent_run_step(&manifest).is_none());
-        assert!(ensure_agent_run_runnable(&manifest).is_ok());
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_executes_registered_agent_with_mock_provider() {
+        let dir = temp_dir("runner-ok");
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("worker.json"),
+            json!({
+                "schema_version": "0.1.0",
+                "id": "test/worker",
+                "name": "Worker",
+                "version": "0.1.0",
+                "side": "shared",
+                "system_prompt": "You are a test worker."
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let memory = Arc::new(Memory::open(dir.join("rawmate.db")).unwrap());
+        let cfg = mock_config(&dir.join("rawmate.db"));
+        let tools = rawmate_tools::default_tools(None, None, Vec::new());
+        let runner = WorkflowAgentRunner::new(
+            memory,
+            cfg,
+            tools.clone(),
+            Arc::new(DenyAllApprovals),
+            agents,
+        );
+
+        let result = runner
+            .run_agent(AgentRunRequest {
+                agent: "test/worker".into(),
+                input: json!({ "message": "hi" }),
+                run_id: "test-run".into(),
+                step_id: "think".into(),
+                attempt: 1,
+                timeout_ms: 0,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("agent runs with the mock provider");
+
+        assert_eq!(result.output["answer"], json!("mock response: hi"));
+        assert_eq!(result.output["provider"], json!("mock"));
+        assert_eq!(result.output["model"], json!("mock-1"));
+        assert!(
+            result.output.get("run_id").is_none(),
+            "sub-run id must not leak into the step output: {}",
+            result.output
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_refuses_unconfigured_provider_and_missing_agent() {
+        let dir = temp_dir("runner-refuse");
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("broken.json"),
+            json!({
+                "schema_version": "0.1.0",
+                "id": "test/broken",
+                "name": "Broken",
+                "version": "0.1.0",
+                "side": "shared",
+                "model": { "provider": "absent" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let memory = Arc::new(Memory::open(dir.join("rawmate.db")).unwrap());
+        let cfg = mock_config(&dir.join("rawmate.db"));
+        let tools = rawmate_tools::default_tools(None, None, Vec::new());
+        let runner =
+            WorkflowAgentRunner::new(memory, cfg, tools, Arc::new(DenyAllApprovals), agents);
+
+        let error = run_refusing(&runner, "test/broken").await;
+        assert!(matches!(error, AgentRunnerError::Invalid(_)), "{error:?}");
+        assert!(error.to_string().contains("not configured"), "{error}");
+
+        let missing = run_refusing(&runner, "test/nope").await;
+        assert!(
+            matches!(missing, AgentRunnerError::NotFound(_)),
+            "{missing:?}"
+        );
+        assert!(missing.to_string().contains("not found"), "{missing}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn run_refusing(runner: &WorkflowAgentRunner, agent: &str) -> AgentRunnerError {
+        match runner
+            .run_agent(AgentRunRequest {
+                agent: agent.to_string(),
+                input: json!({ "message": "hi" }),
+                run_id: "test-run".into(),
+                step_id: "think".into(),
+                attempt: 1,
+                timeout_ms: 0,
+                cancel: CancellationToken::new(),
+            })
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("agent '{agent}' should have been refused"),
+        }
+    }
+
+    fn mock_config(db: &Path) -> Config {
+        Config {
+            model: rawmate_config::ModelConfig {
+                default_provider: "mock".to_string(),
+                default_model: Some("mock-1".to_string()),
+                ..Default::default()
+            },
+            providers: [(
+                "mock".to_string(),
+                rawmate_config::ProviderConfig {
+                    kind: "mock".to_string(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            runtime: rawmate_config::RuntimeConfig {
+                db_path: db.to_string_lossy().into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -4,10 +4,11 @@
 //! store) rather than internal functions, so a change to a flag name or an
 //! output shape fails here.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nonce = std::time::SystemTime::now()
@@ -52,6 +53,49 @@ impl Fixture {
         self.dir.join(name)
     }
 
+    /// Fixture configured with the offline `mock` provider (default), so agent
+    /// runs are deterministic and need no API keys.
+    fn new_mock(tag: &str) -> Self {
+        let fx = Self::new(tag);
+        let config = fx.dir.join("rawmate.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[model]\ndefault_provider = \"mock\"\ndefault_model = \"mock-1\"\n\n[providers.mock]\nkind = \"mock\"\n\n[runtime]\ndb_path = '{}'\n",
+                fx.dir.join("rawmate.db").display()
+            ),
+        )
+        .unwrap();
+        fx
+    }
+
+    /// Write a JSON file (creating parents) and return its path.
+    fn json_file(&self, name: &str, value: &Value) -> PathBuf {
+        let path = self.dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+        path
+    }
+
+    /// Run the CLI with piped stdin (for interactive approval prompts).
+    fn run_with_stdin(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rawmate"))
+            .arg("--config")
+            .arg(self.dir.join("rawmate.toml"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(stdin.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_rawmate"))
             .arg("--config")
@@ -84,21 +128,96 @@ const HANDOFF_MANIFEST: &str = r#"{
   ]
 }"#;
 
-const AGENT_MANIFEST: &str = r#"{
-  "schema_version": "0.1.0",
-  "id": "e2e/agent",
-  "steps": [
-    { "id": "think", "kind": "agent_run", "agent": "buyer-discovery", "input": { "message": "hi" } },
-    { "id": "echo", "kind": "tool_call", "tool": "echo", "args": { "text": "x" } }
-  ]
-}"#;
-
 const BAD_MANIFEST: &str = r#"{
   "schema_version": "0.1.0",
   "id": "e2e/bad",
   "steps": [
     { "id": "a", "kind": "tool_call", "tool": "echo", "args": { "text": "x" } },
     { "id": "a", "kind": "delay", "duration_secs": 0 }
+  ]
+}"#;
+
+const AGENT_WORKER: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/worker",
+  "name": "Worker",
+  "version": "0.1.0",
+  "side": "shared",
+  "system_prompt": "You are a test worker."
+}"#;
+
+const AGENT_BROKEN_PROVIDER: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/broken",
+  "name": "Broken",
+  "version": "0.1.0",
+  "side": "shared",
+  "model": { "provider": "absent" },
+  "system_prompt": "You are a test agent."
+}"#;
+
+const AGENT_RUN_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/agent-run",
+  "inputs": { "message": { "type": "string" } },
+  "steps": [
+    {
+      "id": "think",
+      "kind": "agent_run",
+      "agent": "e2e/worker",
+      "input": { "message": "{{inputs.message}}" },
+      "timeout_secs": 30
+    },
+    { "id": "echo", "kind": "tool_call", "tool": "echo", "args": { "text": "{{steps.think.output.answer}}" } }
+  ]
+}"#;
+
+const AGENT_RUN_MISSING_AGENT_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/agent-missing",
+  "steps": [
+    { "id": "think", "kind": "agent_run", "agent": "e2e/does-not-exist", "input": { "message": "hi" } },
+    { "id": "after", "kind": "tool_call", "tool": "echo", "args": { "text": "after" } }
+  ]
+}"#;
+
+const AGENT_RUN_BAD_PROVIDER_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/agent-bad-provider",
+  "steps": [
+    { "id": "think", "kind": "agent_run", "agent": "e2e/broken", "input": { "message": "hi" } },
+    { "id": "after", "kind": "tool_call", "tool": "echo", "args": { "text": "after" } }
+  ]
+}"#;
+
+const AGENT_THEN_HANDOFF_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/agent-handoff",
+  "inputs": { "message": { "type": "string" } },
+  "steps": [
+    { "id": "ask", "kind": "handoff", "prompt": "Start the agent run?" },
+    { "id": "think", "kind": "agent_run", "agent": "e2e/worker", "input": { "message": "{{inputs.message}}" } },
+    { "id": "echo", "kind": "tool_call", "tool": "echo", "args": { "text": "{{steps.think.output.answer}}" } }
+  ]
+}"#;
+
+const APPROVAL_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/approval",
+  "inputs": { "id": { "type": "string" }, "customer": { "type": "string" } },
+  "steps": [
+    {
+      "id": "guard",
+      "kind": "tool_call",
+      "tool": "echo",
+      "args": { "text": "before" },
+      "retry": { "max_attempts": 3, "backoff_ms": [0], "retry_on": ["approval_denied"] },
+      "requires_approval": {
+        "action": "crm.delete",
+        "detail_template": "Delete {{inputs.id}} for {{inputs.customer}}"
+      }
+    },
+    { "id": "after", "kind": "tool_call", "tool": "echo", "args": { "text": "after" } }
   ]
 }"#;
 
@@ -196,32 +315,366 @@ fn workflow_run_status_resume_handoff_round_trip() {
 }
 
 #[test]
-fn workflow_run_refuses_agent_run_and_names_the_step() {
-    let fx = Fixture::new("agent");
-    let manifest = fx.file("agent.json", AGENT_MANIFEST);
+fn workflow_run_executes_agent_run_with_mock_provider() {
+    let fx = Fixture::new_mock("agent-run");
+    let agent = fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_RUN_MANIFEST);
+    let store = fx.store("store");
+    let agents = fx.dir.join("agents");
+
+    let summary = fx.json(&fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--input",
+        "message=hello",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["failed_step"], Value::Null);
+    // The sub-run output is the stable projection, not the raw runtime object.
+    assert_eq!(
+        summary["outputs"]["think"]["answer"],
+        json!("mock response: hello")
+    );
+    assert_eq!(summary["outputs"]["think"]["provider"], json!("mock"));
+    assert_eq!(summary["outputs"]["think"]["model"], json!("mock-1"));
+    assert!(
+        summary["outputs"]["think"].get("run_id").is_none(),
+        "sub-run id leaked into step output: {}",
+        summary["outputs"]["think"]
+    );
+    // The agent output feeds the next step through templates.
+    assert_eq!(
+        summary["outputs"]["echo"]["echo"],
+        json!("mock response: hello")
+    );
+    assert!(agent.exists());
+}
+
+#[test]
+fn workflow_run_resolves_agent_from_custom_agents_dir() {
+    let fx = Fixture::new_mock("agent-dir");
+    let agents = fx.dir.join("custom-agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("worker.json"), AGENT_WORKER).unwrap();
+    let manifest = fx.file("workflow.json", AGENT_RUN_MANIFEST);
+    let store = fx.store("store");
+
+    let summary = fx.json(&fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--input",
+        "message=from-custom-dir",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(
+        summary["outputs"]["think"]["answer"],
+        json!("mock response: from-custom-dir")
+    );
+}
+
+#[test]
+fn workflow_resume_executes_agent_step_after_handoff() {
+    let fx = Fixture::new_mock("agent-resume");
+    fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_THEN_HANDOFF_MANIFEST);
+    let store = fx.store("store");
+    let agents = fx.dir.join("agents");
+
+    let paused = fx.json(&fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--input",
+        "message=resume-me",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["pause"]["step_id"], "ask");
+
+    // The resume path builds the same engine wiring, so the agent step that
+    // comes after the handoff runs with the mock provider.
+    let resumed = fx.json(&fx.run(&[
+        "workflow",
+        "resume",
+        paused["run_id"].as_str().unwrap(),
+        "--input",
+        "answer=go",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(resumed["status"], "completed");
+    assert_eq!(
+        resumed["outputs"]["think"]["answer"],
+        json!("mock response: resume-me")
+    );
+    assert_eq!(
+        resumed["outputs"]["echo"]["echo"],
+        json!("mock response: resume-me")
+    );
+}
+
+#[test]
+fn workflow_run_refuses_when_no_provider_is_configured() {
+    // Production-shaped config: no [providers.*] section, so the default
+    // openai-compatible provider has no backend. The runner must refuse with a
+    // clear configuration error instead of fabricating an agent output.
+    let fx = Fixture::new("no-provider");
+    fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_RUN_MANIFEST);
     let store = fx.store("store");
 
     let output = fx.run(&[
         "workflow",
         "run",
         manifest.to_str().unwrap(),
+        "--input",
+        "message=hi",
+        "--agents-dir",
+        fx.dir.join("agents").to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "think");
+    assert_eq!(summary["error_class"], "validation");
+    assert!(
+        summary["error"]
+            .as_str()
+            .unwrap()
+            .contains("provider 'openai-compatible' is not configured"),
+        "error: {}",
+        summary["error"]
+    );
+    assert!(summary["outputs"].get("think").is_none());
+    assert!(summary["outputs"].get("after").is_none());
+}
+
+#[test]
+fn workflow_run_rejects_unknown_agent_without_faking_output() {
+    let fx = Fixture::new_mock("agent-missing");
+    let manifest = fx.file("workflow.json", AGENT_RUN_MISSING_AGENT_MANIFEST);
+    let store = fx.store("store");
+
+    let output = fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--agents-dir",
+        fx.dir.join("agents").to_str().unwrap(),
         "--store",
         store.to_str().unwrap(),
     ]);
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(2),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("agent_run"), "{stderr}");
-    assert!(stderr.contains("'think'"), "{stderr}");
-    assert!(stderr.contains("no agent runner"), "{stderr}");
-    // Nothing was persisted: no fake run/step output.
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "think");
+    assert_eq!(summary["error_class"], "agent_not_found");
     assert!(
-        !store.exists(),
-        "store should not be created before the refusal"
+        summary["error"].as_str().unwrap().contains("not found"),
+        "error: {}",
+        summary["error"]
+    );
+    // No fabricated output: the failed agent step is absent and the run stopped.
+    assert!(
+        summary["outputs"].get("think").is_none(),
+        "outputs: {}",
+        summary["outputs"]
+    );
+    assert!(summary["outputs"].get("after").is_none());
+}
+
+#[test]
+fn workflow_run_rejects_unconfigured_provider_without_faking_output() {
+    let fx = Fixture::new_mock("agent-bad-provider");
+    let _agent = fx.json_file(
+        "agents/broken.json",
+        &serde_json::from_str::<Value>(AGENT_BROKEN_PROVIDER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_RUN_BAD_PROVIDER_MANIFEST);
+    let store = fx.store("store");
+
+    let output = fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--agents-dir",
+        fx.dir.join("agents").to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "think");
+    // A missing provider is a configuration error, not a transient failure:
+    // it must not be retried or reported as success.
+    assert_eq!(summary["error_class"], "validation");
+    assert!(
+        summary["error"]
+            .as_str()
+            .unwrap()
+            .contains("not configured"),
+        "error: {}",
+        summary["error"]
+    );
+    assert!(summary["outputs"].get("think").is_none());
+    assert!(summary["outputs"].get("after").is_none());
+}
+
+#[test]
+fn workflow_approval_allow_completes_and_prompts_with_action_and_detail() {
+    let fx = Fixture::new("approval-allow");
+    let manifest = fx.file("workflow.json", APPROVAL_MANIFEST);
+    let store = fx.store("store");
+
+    let output = fx.run_with_stdin(
+        &[
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "id=cust-1",
+            "--input",
+            "customer=Acme",
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        "y\n",
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["outputs"]["guard"]["echo"], json!("before"));
+    assert_eq!(summary["outputs"]["after"]["echo"], json!("after"));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("crm.delete"),
+        "prompt missing action: {stderr}"
+    );
+    assert!(
+        stderr.contains("Delete cust-1 for Acme"),
+        "prompt missing templated detail: {stderr}"
+    );
+    assert!(
+        stderr.contains("Approve?"),
+        "prompt missing question: {stderr}"
+    );
+}
+
+#[test]
+fn workflow_approval_deny_fails_and_is_not_retried() {
+    let fx = Fixture::new("approval-deny");
+    let manifest = fx.file("workflow.json", APPROVAL_MANIFEST);
+    let store = fx.store("store");
+
+    let output = fx.run_with_stdin(
+        &[
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "id=cust-1",
+            "--input",
+            "customer=Acme",
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        "n\n",
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "guard");
+    assert_eq!(summary["error_class"], "approval_denied");
+    assert!(summary["error"]
+        .as_str()
+        .unwrap()
+        .contains("approval denied"));
+    assert!(summary["outputs"].get("after").is_none());
+
+    // The step recorded a single attempt (denied steps are not retried, even
+    // when the manifest retries approval_denied) and the run stopped there.
+    let status = fx.json(&fx.run(&[
+        "workflow",
+        "status",
+        summary["run_id"].as_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["steps"]["guard"]["status"], "denied");
+    assert_eq!(status["steps"]["guard"]["attempt"], 1);
+    assert_eq!(status["steps"]["after"], Value::Null);
+}
+
+#[test]
+fn workflow_yes_denies_all_approvals_without_prompting() {
+    let fx = Fixture::new("approval-yes");
+    let manifest = fx.file("workflow.json", APPROVAL_MANIFEST);
+    let store = fx.store("store");
+
+    let output = fx.run(&[
+        "workflow",
+        "run",
+        manifest.to_str().unwrap(),
+        "--input",
+        "id=cust-1",
+        "--input",
+        "customer=Acme",
+        "--yes",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "guard");
+    assert_eq!(summary["error_class"], "approval_denied");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Approve?"),
+        "--yes must deny non-interactively, not prompt: {stderr}"
     );
 }
 
@@ -243,7 +696,11 @@ fn workflow_validate_reports_structure_and_rejects_invalid_manifests() {
     let bad = fx.file("bad.json", BAD_MANIFEST);
     let output = fx.run(&["workflow", "validate", bad.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate step id"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("duplicate step id"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

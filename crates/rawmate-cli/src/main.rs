@@ -27,6 +27,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod agent_runner;
 mod matching;
 mod workflow;
 
@@ -46,6 +47,9 @@ struct Cli {
     /// Non-interactive: deny all approval requests
     #[arg(long, global = true)]
     yes: bool,
+    /// Directory searched for agent manifests by id (default: agents)
+    #[arg(long, global = true, default_value = "agents")]
+    agents_dir: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -240,7 +244,17 @@ async fn main() -> Result<()> {
             visibility,
             license_scope,
         )?,
-        Command::Workflow { action } => workflow::run_command(&cfg, action).await?,
+        Command::Workflow { action } => {
+            workflow::run_command(
+                &cfg,
+                action,
+                workflow::WorkflowOptions {
+                    deny_all_approvals: cli.yes,
+                    agents_dir: cli.agents_dir.clone(),
+                },
+            )
+            .await?
+        }
         Command::Matching { action } => matching::run_command(&cfg, action)?,
     }
     Ok(())

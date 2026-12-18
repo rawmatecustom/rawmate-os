@@ -302,3 +302,24 @@ wired to the reference server only.
   state; the engine keeps unredacted values in memory for execution.
 - On Unix, store directories are 0700 and run files 0600. A regression test
   covers a secret in both run input and a step output, plus file modes.
+
+### Item 19 — agent_run execution and interactive approvals (complete)
+
+- `WorkflowAgentRunner` resolves agent paths/ids under `--agents-dir`, checks
+  the provider is configured, and runs the agent through
+  `AgentRuntime::run_prompt_cancellable` with the workflow's tools, memory, and
+  approval gate. It stores a deterministic projection (`answer`, `steps`,
+  `model`, `provider`), never fabricates output, and detaches the sub-run so
+  cancellation/timeout still finalizes its memory row.
+- `requires_approval` steps use `CliApprovalGate` (action/detail prompt) or
+  `DenyAllApprovals` with `--yes`; denials fail with `approval_denied` on one
+  attempt even when the retry policy includes it.
+- Added 9 CLI e2e tests: mock agent success, custom agents dir, resume after
+  handoff, unknown agent/unconfigured provider refusal, approval allow/deny,
+  `--yes` deny-all, and handoff/resume. Workspace: 145 tests, fmt/clippy/
+  release build clean.
+- Limitations: cancellation is detected by matching the runtime's exact
+  "cancelled" error string; sub-run id/token counters are omitted from the
+  step projection; a configured-but-keyless provider fails at the model call;
+  `--agents-dir` defaults to cwd-relative `agents`; a hard SIGKILL can leave a
+  sub-run row `running`.

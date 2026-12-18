@@ -240,9 +240,23 @@ as strings, since they become the handoff step's output and templates
 interpolate them into tool args. Runs live in the JSON store, not the SQLite
 `runs` table, so `rawmate runs` does not list them.
 
-`agent_run` steps are rejected before any run is created, with an error that
-names the step and agent: this CLI build wires no agent runner, and producing
-an output would fabricate success.
+`agent_run` steps are executed through the CLI's `AgentRunner`
+(`crates/rawmate-cli/src/agent_runner.rs`): it resolves the agent by manifest
+path or registered id under `--agents-dir` (default `agents`), checks that the
+agent's provider is configured, and runs the manifest through
+`rawmate_runtime`'s prompt loop with the same tool registry, memory store and
+approval gate as the workflow. The step output is a stable projection
+(`answer`, `steps`, `model`, `provider`) — the sub-run id and token counters
+are omitted so repeated runs produce the same JSON. A missing agent fails the
+step with `agent_not_found`; an unconfigured provider fails with `validation`
+and a clear message. The CLI never fabricates an agent output, and sub-runs
+are persisted in the same SQLite memory DB (visible to `rawmate runs`).
+
+Steps with `requires_approval` are gated by an interactive prompt showing the
+action and the (template-resolved) detail; `--yes` denies all approvals
+instead of prompting. A denied step records `denied`, fails the run with
+`approval_denied`, and is not retried even if the step's retry policy lists
+`approval_denied` (the denial short-circuits the engine's retry loop).
 
 `rawmate matching rank` (implemented alongside the engine) uses the same
 snapshot resolution as `rawmate directory` (`--snapshot`, else
