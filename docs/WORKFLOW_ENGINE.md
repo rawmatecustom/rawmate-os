@@ -220,14 +220,38 @@ rawmate workflow run workflows/buyer-discovery.json --input message="find HVACâ€
 the engine must not duplicate manifest loading or provider resolution
 (`AgentRuntime::model_for`/`tools_for` are reused).
 
-`rawmate-cli` additions:
+`rawmate-cli` additions (implemented; JSON on stdout, run store under
+`~/.rawmate/workflows` or `--store DIR`):
 
 ```
-rawmate workflow run <file> [--input k=v ...] [--yes]
-rawmate workflow list | show <run-id> | resume <run-id> | cancel <run-id>
+rawmate workflow validate <file>
+rawmate workflow run <file> [--input k=v ...] [--store DIR]
+rawmate workflow status <run-id> --store DIR
+rawmate workflow resume <run-id> [--input k=v ...] --store DIR
+rawmate workflow cancel <run-id> --store DIR
 ```
 
-`rawmate runs` lists workflow runs too (filter `--kind workflow`).
+Exit codes for `workflow run`/`resume`: 0 when the run completed or is paused
+at a handoff, 2 when it failed, 1 on usage/manifest/store errors. Outputs are
+JSON: `status`, `outputs` per step, and on failure `failed_step` +
+`error_class`; a paused run also carries `pause` (step, prompt, `resume_as`)
+and a ready-to-use `resume_command`. `resume` sends `--input` values through
+as strings, since they become the handoff step's output and templates
+interpolate them into tool args. Runs live in the JSON store, not the SQLite
+`runs` table, so `rawmate runs` does not list them.
+
+`agent_run` steps are rejected before any run is created, with an error that
+names the step and agent: this CLI build wires no agent runner, and producing
+an output would fabricate success.
+
+`rawmate matching rank` (implemented alongside the engine) uses the same
+snapshot resolution as `rawmate directory` (`--snapshot`, else
+`[directory] snapshot_path` / `RAWMATE_DIRECTORY_SNAPSHOT`), parses criteria
+with `rawmate_matching::parse_criteria_json`, and ranks with
+`DirectoryIndex::rank_all`. `--limit/--offset` slice that full ranking;
+`--all` returns every row. JSON output includes `score`, `excluded`,
+`exclusion_reasons`, per-criterion evidence, and `eligible_total`/`total` so
+pagination is unambiguous.
 
 ---
 

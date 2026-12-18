@@ -1,6 +1,7 @@
 //! `rawmate` CLI — local agent runtime control.
 //!
-//! Commands: init, doctor, agents, run, runs, events, sync.
+//! Commands: init, doctor, agents, run, runs, events, sync, workflow,
+//! matching.
 //! Everything works offline; `sync`/`login` engage the official network when
 //! configured (Phase 2+).
 
@@ -25,6 +26,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+
+mod matching;
+mod workflow;
 
 #[derive(Parser)]
 #[command(
@@ -150,6 +154,16 @@ enum Command {
     },
     /// Push queued events to the official RawMate network (needs config)
     Sync,
+    /// Validate or run durable workflows (`rawmate workflow --help`)
+    Workflow {
+        #[command(subcommand)]
+        action: workflow::WorkflowAction,
+    },
+    /// Rank companies from a directory snapshot against match criteria
+    Matching {
+        #[command(subcommand)]
+        action: matching::MatchingAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,6 +240,8 @@ async fn main() -> Result<()> {
             visibility,
             license_scope,
         )?,
+        Command::Workflow { action } => workflow::run_command(&cfg, action).await?,
+        Command::Matching { action } => matching::run_command(&cfg, action)?,
     }
     Ok(())
 }

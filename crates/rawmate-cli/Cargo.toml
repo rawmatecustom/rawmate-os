@@ -31,6 +31,9 @@ rawmate-events.workspace = true
 rawmate-tools.workspace = true
 rawmate-runtime.workspace = true
 rawmate-network.workspace = true
+rawmate-workflow.workspace = true
+rawmate-matching.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+async-trait.workspace = true

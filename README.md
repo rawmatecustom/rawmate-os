@@ -70,6 +70,43 @@ not configured" error instead of returning empty results. Searches are
 deterministic and read only the snapshot — no companies, prices, or contacts
 are invented.
 
+## Workflows and matching (local)
+
+`rawmate workflow` runs JSON manifests with the durable engine in
+`rawmate-workflow` (tool steps, handoffs, retries, timeouts, cancellation,
+resumable across processes):
+
+```sh
+rawmate workflow validate workflow.json
+rawmate workflow run workflow.json --input message="find HVAC suppliers"
+rawmate workflow status <run-id>
+rawmate workflow resume <run-id> --input answer=42
+rawmate workflow cancel <run-id>
+```
+
+Runs are persisted as JSON files under `~/.rawmate/workflows` (`--store DIR`
+overrides). `run` prints one JSON document (status, per-step outputs, and on
+failure the failing step + error class) and exits 0 when completed or paused
+at a handoff, 2 when failed. `resume` passes `--input` values through as
+strings — they become the handoff step's output. `agent_run` steps are not
+executed by this build: `run` refuses them with an error naming the step
+instead of inventing output.
+
+`rawmate matching rank` scores a directory snapshot against criteria JSON with
+the deterministic ranker in `rawmate-matching`/`rawmate-directory`:
+
+```sh
+rawmate matching rank --criteria criteria.json --snapshot data/directory-snapshot.json.gz --limit 10
+rawmate matching rank --criteria criteria.json --snapshot data/directory-snapshot.json.gz --all
+```
+
+Output is one JSON document: `results[]` entries carry `score`, `excluded`,
+`exclusion_reasons`, per-criterion evidence, and the library's `reasons()`
+strings. `--limit/--offset` page the full ranking (hard-filtered companies
+come last with their reasons); `--all` returns it unpaginated. Without
+`--snapshot` it falls back to `[directory] snapshot_path` or
+`RAWMATE_DIRECTORY_SNAPSHOT`, like `rawmate directory`.
+
 ## Installation and sync
 
 Each install gets a local identity (`rawmate install`; also created

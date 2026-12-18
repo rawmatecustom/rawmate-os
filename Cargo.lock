@@ -1170,6 +1170,7 @@ name = "rawmate-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "clap",
@@ -1178,11 +1179,13 @@ dependencies = [
  "rawmate-config",
  "rawmate-directory",
  "rawmate-events",
+ "rawmate-matching",
  "rawmate-memory",
  "rawmate-models",
  "rawmate-network",
  "rawmate-runtime",
  "rawmate-tools",
+ "rawmate-workflow",
  "reqwest",
  "serde",
  "serde_json",
