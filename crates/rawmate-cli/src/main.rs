@@ -28,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 mod agent_runner;
+mod demo;
 mod matching;
 mod workflow;
 
@@ -192,6 +193,31 @@ enum Command {
         #[command(subcommand)]
         action: matching::MatchingAction,
     },
+    /// Offline mock demos (no external providers; all commercial data is mock).
+    Demo {
+        #[command(subcommand)]
+        action: DemoAction,
+    },
+}
+
+/// Offline mock demo workflows.
+#[derive(Subcommand)]
+enum DemoAction {
+    /// Walk a buyer through a scripted mock purchase: discover suppliers from
+    /// the local snapshot, shortlist, quote, award behind an approval gate,
+    /// create an order, deliver it, and process one return/refund. Supplier
+    /// records come from the snapshot; all commercial records are mock.
+    Buy {
+        /// Local .json/.json.gz directory snapshot (defaults to the configured snapshot)
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Scripted human decision for the award gate: approve (default), deny, or prompt on stdin
+        #[arg(long, value_parser = ["approve", "deny", "prompt"], default_value = "approve")]
+        decision: String,
+        /// Print a single JSON object instead of a human timeline
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -291,6 +317,24 @@ async fn main() -> Result<()> {
             .await?
         }
         Command::Matching { action } => matching::run_command(&cfg, action)?,
+        Command::Demo { action } => match action {
+            DemoAction::Buy {
+                snapshot,
+                decision,
+                json,
+            } => {
+                let code = demo::run_command(
+                    &cfg,
+                    demo::DemoOptions {
+                        snapshot,
+                        decision: demo::Decision::parse(&decision),
+                        json,
+                    },
+                )
+                .await?;
+                std::process::exit(code);
+            }
+        },
     }
     Ok(())
 }
