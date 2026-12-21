@@ -761,7 +761,7 @@ async fn execute_loop(
     let mut index = 0;
 
     while index < total {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || persisted_cancellation(inner, &state.run.id).await? {
             return finish_cancelled(inner, state).await;
         }
 
@@ -1247,7 +1247,66 @@ async fn execute_leaf(
             )),
         };
         let detail = detail.as_str().unwrap_or_default().to_string();
-        if !inner.approvals.request(&requirement.action, &detail).await {
+        // Make the pending-approval state observable/durable before blocking on IO.
+        state.run.status = RunStatus::WaitingApproval;
+        state.run.current_step = Some(step_id.clone());
+        state.run.updated_at = Utc::now();
+        persist(inner, state).await?;
+        let approval_started = Utc::now();
+        let approved = match request_approval(
+            inner,
+            state,
+            step,
+            cancel,
+            &requirement.action,
+            &detail,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(error) => {
+                // Record the interrupted approval as a failed attempt so the run
+                // has a deterministic step record (same shape other leaf failures
+                // produce) before the engine finalizes the run.
+                let attempt = next_attempt(state, &step_id);
+                record_step(
+                    state,
+                    StepRecord {
+                        step_id: step_id.clone(),
+                        attempt,
+                        status: StepStatus::Failed,
+                        output: None,
+                        error: Some(error.message.clone()),
+                        started_at: approval_started,
+                        finished_at: Some(Utc::now()),
+                    },
+                );
+                set_context_step(
+                    &mut state.run.context,
+                    &step_id,
+                    StepStatus::Failed,
+                    Value::Null,
+                    Some(error.message.clone()),
+                    attempt,
+                );
+                state.run.status = RunStatus::Running;
+                persist(inner, state).await?;
+                emit_step_event(
+                    inner,
+                    state,
+                    "failed",
+                    attempt,
+                    &step_id,
+                    json!({"error": error.message, "phase": "approval"}),
+                )
+                .await;
+                return Err(StepError { attempt, ..error });
+            }
+        };
+        // Approval decision received; resume normal running state.
+        state.run.status = RunStatus::Running;
+        state.run.updated_at = Utc::now();
+        if !approved {
             let attempt = next_attempt(state, &step_id);
             let now = Utc::now();
             record_step(
@@ -1828,6 +1887,19 @@ fn resolve_step_ref(
 }
 
 async fn persist(inner: &Arc<EngineInner>, state: &ExecutionState) -> Result<(), EngineError> {
+    // A cancellation persisted by another process is terminal. A stale
+    // in-process run must not write `running`/`completed` back over it; the
+    // active runner observes the token or the store watcher and finalizes as
+    // cancelled instead.
+    if state.run.status != RunStatus::Cancelled
+        && matches!(
+            inner.store.load(&state.run.id).await?,
+            Some(stored) if stored.run.status == RunStatus::Cancelled
+        )
+    {
+        return Ok(());
+    }
+
     let mut run = state.run.clone();
     run.context.steps = state
         .steps
@@ -1905,6 +1977,20 @@ async fn finish_run(
     error: Option<String>,
     error_class: Option<ErrorClass>,
 ) -> Result<RunOutcome, EngineError> {
+    // A cancellation from another process is durable and terminal. If it
+    // arrived while this run was still executing, report/persist Cancelled
+    // instead of letting a late success/failure overwrite it.
+    let (status, error, error_class) =
+        if status == RunStatus::Cancelled || !persisted_cancellation(inner, &state.run.id).await? {
+            (status, error, error_class)
+        } else {
+            (
+                RunStatus::Cancelled,
+                Some("run cancelled".into()),
+                Some(ErrorClass::Cancelled),
+            )
+        };
+
     state.run.status = status;
     state.run.error = error;
     state.run.error_class = error_class;
@@ -2120,6 +2206,118 @@ fn resolve_workflow_timeout(
         None
     } else {
         Some(tokio::time::Duration::from_secs(seconds))
+    }
+}
+
+async fn request_approval(
+    inner: &Arc<EngineInner>,
+    state: &mut ExecutionState,
+    step: &Step,
+    cancel: &CancellationToken,
+    action: &str,
+    detail: &str,
+) -> Result<bool, StepError> {
+    let step_id = step.id.clone();
+    let run_id = state.run.id.clone();
+
+    // Persist the waiting state before prompting so `workflow status` and a
+    // `workflow cancel` in another process see a real human gate, not just a
+    // generic running step.
+    state.run.status = RunStatus::WaitingApproval;
+    state.run.current_step = Some(step_id.clone());
+    state.run.updated_at = Utc::now();
+    persist(inner, state).await?;
+    emit_step_event(
+        inner,
+        state,
+        "approval_requested",
+        0,
+        &step_id,
+        json!({"action": action, "detail": detail}),
+    )
+    .await;
+
+    let timeout = resolve_step_timeout(step, &inner.config);
+    let gate = Arc::clone(&inner.approvals);
+    let action_owned = action.to_string();
+    let detail_owned = detail.to_string();
+    let watcher_inner = Arc::clone(inner);
+    let watcher_run_id = run_id.clone();
+    let cancelled = || {
+        StepError::new(
+            ErrorClass::Cancelled,
+            "run cancelled while waiting for approval",
+            &step_id,
+            0,
+        )
+    };
+
+    let decision = async {
+        // Approvals are interactive/IO-bound gates: enforce the step timeout
+        // and both cancellation paths while waiting, rather than hanging.
+        let work = gate.request(&action_owned, &detail_owned);
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, work).await {
+                Ok(approved) => Ok(approved),
+                Err(_) => Err(StepError::new(
+                    ErrorClass::Timeout,
+                    format!(
+                        "step '{}' timed out waiting for approval after {}s",
+                        step_id,
+                        limit.as_secs()
+                    ),
+                    &step_id,
+                    0,
+                )),
+            },
+            None => Ok(work.await),
+        }
+    };
+
+    let approved = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        _ = watch_persisted_cancellation(&watcher_inner, &watcher_run_id) => return Err(cancelled()),
+        result = decision => result?,
+    };
+
+    // The gate answered; a remote cancellation may have landed at the same
+    // moment. Do not write `running` over a persisted `cancelled` run.
+    if persisted_cancellation(inner, &run_id).await? {
+        return Err(cancelled());
+    }
+
+    state.run.status = RunStatus::Running;
+    state.run.updated_at = Utc::now();
+    persist(inner, state).await?;
+    emit_step_event(
+        inner,
+        state,
+        "approval_decision",
+        0,
+        &step_id,
+        json!({"action": action, "approved": approved}),
+    )
+    .await;
+    Ok(approved)
+}
+
+async fn persisted_cancellation(inner: &Arc<EngineInner>, run_id: &str) -> Result<bool, StepError> {
+    let stored =
+        inner.store.load(run_id).await.map_err(|error| {
+            StepError::new(ErrorClass::Internal, error.to_string(), "engine", 0)
+        })?;
+    Ok(stored
+        .map(|stored| stored.run.status == RunStatus::Cancelled)
+        .unwrap_or(false))
+}
+
+async fn watch_persisted_cancellation(inner: &Arc<EngineInner>, run_id: &str) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if persisted_cancellation(inner, run_id).await.unwrap_or(false) {
+            return;
+        }
     }
 }
 

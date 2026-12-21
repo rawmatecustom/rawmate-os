@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rawmate_agent_protocol::AgentManifest;
-use rawmate_agent_sdk::{ApprovalGate, EventSink, Tool};
+use rawmate_agent_sdk::{AgentError, ApprovalGate, EventSink, Tool};
 use rawmate_memory::Memory;
 use rawmate_runtime::{
     load_manifest_dir, load_manifest_file, AgentRuntime, CancellationToken as RuntimeCancellation,
@@ -150,9 +150,17 @@ impl WorkflowAgentRunner {
             } => Err(AgentRunnerError::Timeout),
             result = result_rx => match result {
                 Ok(Ok(output)) => Ok(project_output(output)),
-                // The runtime flattens AgentError into anyhow; its cancellation
-                // variant displays exactly "cancelled".
-                Ok(Err(error)) if error.to_string() == "cancelled" => Err(AgentRunnerError::Cancelled),
+                // The runtime flattens AgentError into anyhow; downcast instead
+                // of matching its display string so wording changes cannot turn
+                // a cancellation into a generic failure.
+                Ok(Err(error))
+                    if matches!(
+                        error.downcast_ref::<AgentError>(),
+                        Some(AgentError::Cancelled)
+                    ) =>
+                {
+                    Err(AgentRunnerError::Cancelled)
+                }
                 Ok(Err(error)) => Err(AgentRunnerError::Failed(error.to_string())),
                 Err(_) => Err(AgentRunnerError::Failed(
                     "agent runner task ended unexpectedly".into(),

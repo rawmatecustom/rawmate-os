@@ -17,6 +17,7 @@ use rawmate_memory::Memory;
 use rawmate_models::{ChatMessage, ModelProvider};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,20 +176,93 @@ mod tests {
     }
 }
 
+/// Default time a CLI approval waits for a line on stdin before denying.
+const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 30;
+
+/// One prompt/answer exchange with the dedicated stdin reader.
+struct ApprovalRequest {
+    action: String,
+    detail: String,
+    response: tokio::sync::oneshot::Sender<bool>,
+}
+
+type ApprovalSender = tokio::sync::mpsc::UnboundedSender<ApprovalRequest>;
+
+/// Lazily started stdin reader. A single owner avoids concurrent readers
+/// racing for the same line; timed-out requests are dropped through their
+/// oneshot receiver instead of leaving a blocking task holding a global lock.
+static STDIN_APPROVALS: std::sync::OnceLock<ApprovalSender> = std::sync::OnceLock::new();
+
+fn stdin_approvals() -> ApprovalSender {
+    STDIN_APPROVALS
+        .get_or_init(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApprovalRequest>();
+            let _ = std::thread::spawn(move || {
+                while let Some(request) = rx.blocking_recv() {
+                    eprintln!(
+                        "\n[approval required] {}\n{}\nApprove? [y/N] ",
+                        request.action, request.detail
+                    );
+                    let _ = std::io::stderr().flush();
+
+                    let mut line = String::new();
+                    let approved = match std::io::stdin().read_line(&mut line) {
+                        Ok(0) => false, // EOF / no input
+                        Ok(_) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
+                        Err(_) => false,
+                    };
+                    let _ = request.response.send(approved);
+                }
+            });
+            tx
+        })
+        .clone()
+}
+
+/// How long `CliApprovalGate` waits for input. `RAWMATE_APPROVAL_TIMEOUT_SECS`
+/// lets tests and operators bound interactive waits without changing the CLI
+/// surface; invalid/zero values fall back to the 30s default.
+fn approval_timeout() -> Duration {
+    std::env::var("RAWMATE_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+}
+
 /// CLI approval gate: prompts on stdin. Non-interactive contexts should inject
 /// a scripted gate instead.
+///
+/// A slow or missing human decision is fail-closed: EOF, read errors,
+/// timeouts, and any answer other than `y`/`yes` are treated as denial. The
+/// engine wraps the request in its own cancellation check; this timeout bounds
+/// stdin waits even when no engine token is available (e.g. `rawmate run`).
 pub struct CliApprovalGate;
 
 #[async_trait]
 impl ApprovalGate for CliApprovalGate {
     async fn request(&self, action: &str, detail: &str) -> bool {
-        eprintln!("\n[approval required] {action}\n{detail}\nApprove? [y/N] ");
-        use std::io::Write;
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(_) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
-            Err(_) => false,
+        let (response, reply) = tokio::sync::oneshot::channel();
+        if stdin_approvals()
+            .send(ApprovalRequest {
+                action: action.to_string(),
+                detail: detail.to_string(),
+                response,
+            })
+            .is_err()
+        {
+            return false;
+        }
+
+        let limit = approval_timeout();
+        match tokio::time::timeout(limit, reply).await {
+            Ok(Ok(approved)) => approved,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                eprintln!("\n[approval timed out after {}s; denying]", limit.as_secs());
+                false
+            }
         }
     }
 }
