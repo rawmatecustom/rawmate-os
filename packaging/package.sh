@@ -248,6 +248,10 @@ rm -f "$ZIP"
 if command -v zip >/dev/null 2>&1; then
   ( cd "$STAGE_PARENT" && zip -r -q "$ZIP" "$FOLDER" )
 elif command -v python3 >/dev/null 2>&1; then
+  # MSYS/bash passes /c/... paths to Python, which does not understand them.
+  # Convert to a Windows path when cygpath is available.
+  PY_ZIP="$(cygpath -w "$ZIP" 2>/dev/null || printf '%s' "$ZIP")"
+  PY_FOLDER="$(cygpath -w "$FOLDER" 2>/dev/null || printf '%s' "$FOLDER")"
   ( cd "$STAGE_PARENT" && python3 -c '
 import os, sys, zipfile
 zip_path, folder = sys.argv[1], sys.argv[2]
@@ -257,7 +261,7 @@ with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             full = os.path.join(root, name)
             arc = os.path.relpath(full, os.path.dirname(folder))
             zf.write(full, arc)
-' "$ZIP" "$FOLDER" )
+' "$PY_ZIP" "$PY_FOLDER" )
 else
   echo "error: neither 'zip' nor python3 is available to create the archive" >&2
   exit 2

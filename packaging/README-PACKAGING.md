@@ -18,8 +18,15 @@ signing credentials).
 4. The installer verifies `SHA256SUMS.txt`, runs `init`, `install`, `doctor`,
    a directory search, a mock agent run, and a workflow run in a temporary
    HOME/CWD, then prints the next command.
-5. Try the bundled mock agent/workflow. No Rust, compiler, build tool, API key,
-   or network connection is required.
+5. Try the mock purchase:
+       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --json
+   This is fully offline and uses mock commercial data. Deny the award with:
+       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --decision deny --json
+   Approve exits 0; deny exits 2 and stops before an order.
+6. Try the bundled mock agent/workflow:
+       ./rawmate run --agent ./agents/mock-echo/agent.json "hello"
+       ./rawmate workflow run --config ./rawmate.toml ./workflows/demo-echo.json --input message="hello workflow"
+   No Rust, compiler, build tool, API key, or network connection is required.
 
 The installed folder is portable: `rawmate.exe` (Windows) or `rawmate`
 (macOS/Linux), `rawmate.toml` with the mock provider, the local directory
@@ -106,12 +113,9 @@ and the known limitations. In short:
 
 ## Honest limitations
 
-- The packaged binary is the release CLI from `main` at `4bb395d`; it has no
-  `demo` command. A separate `demo/buy-mock-workflow` branch (`b9d7980`) adds
-  `rawmate demo buy`, but it is not on `main` and is not in this package. The
-  installer therefore runs the existing directory + workflow smoke, and the
-  demo command is a separate feature. If a future build includes the demo,
-  add a smoke step and update this document.
+- The packaged binary is built from merged `main` and includes `rawmate demo
+  buy` (mock purchase, approval gate, delivery, refund). The installer still
+  runs the directory/workflow smoke; the demo is a separate documented command.
 - No code signing or notarization is included. Windows SmartScreen and macOS
   Gatekeeper may warn; buyers should verify the published SHA-256 and
   `SHA256SUMS.txt`.

@@ -17,12 +17,17 @@ QUICK START — WINDOWS (PowerShell)
        powershell -ExecutionPolicy Bypass -File .\install.ps1
    The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
    temporary HOME, and prints your next command.
-3. Try the demo agent:
-       .\rawmate.exe run --agent .\agents\mock-echo\agent.json "hello"
+3. Try the mock purchase:
+       .awmate.exe demo buy --snapshot .\data\directory-snapshot.json.gz --json
+   This is fully offline and uses mock commercial data. Deny the award with:
+       .awmate.exe demo buy --snapshot .\data\directory-snapshot.json.gz --decision deny --json
+   The approve run exits 0; the deny run exits 2 and stops before an order.
+4. Try the demo agent:
+       .awmate.exe run --agent .\agents\mock-echo\agent.json "hello"
    Check health:
-       .\rawmate.exe doctor
+       .awmate.exe doctor --config .awmate.toml
    Run the packaged workflow:
-       .\rawmate.exe workflow run --config .\rawmate.toml .\workflows\demo-echo.json --input message="hello workflow"
+       .awmate.exe workflow run --config .awmate.toml .\workflows\demo-echo.json --input message="hello workflow"
 
 QUICK START — macOS / LINUX (Terminal)
 -------------------------------------
@@ -33,10 +38,15 @@ QUICK START — macOS / LINUX (Terminal)
        bash ./install.sh
    The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
    temporary HOME, and prints your next command.
-3. Try the demo agent:
+3. Try the mock purchase:
+       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --json
+   This is fully offline and uses mock commercial data. Deny the award with:
+       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --decision deny --json
+   The approve run exits 0; the deny run exits 2 and stops before an order.
+4. Try the demo agent:
        ./rawmate run --agent ./agents/mock-echo/agent.json "hello"
    Check health:
-       ./rawmate doctor
+       ./rawmate doctor --config ./rawmate.toml
    Run the packaged workflow:
        ./rawmate workflow run --config ./rawmate.toml ./workflows/demo-echo.json --input message="hello workflow"
 
@@ -50,11 +60,14 @@ WHAT THE INSTALLER DOES
 
 DEMO STATUS
 -----------
-This build has no separate `rawmate demo` command. Instead, the installer and
-this file run the packaged directory search and two-step workflow smoke (the
-existing offline directory/workflow checks). A dedicated `rawmate demo buy`
-command is a separate feature and is not included in this package build. If a
-future build adds it, it will be documented separately.
+This build includes `rawmate demo buy`: a deterministic, fully offline mock
+purchase (discover → shortlist → quote → award → approval → order → deliver →
+return/refund). Supplier records come from the bundled snapshot; every commercial
+record is labeled mock. It is a workflow smoke test, not a live procurement,
+payment, or fulfillment system.
+
+Exit codes: 0 = completed/approved, 2 = approval denied (no order/delivery/
+refund), 1 = tool/IO error. Use `--json` for machine-readable output.
 
 Using your own model later
 -------------------------
