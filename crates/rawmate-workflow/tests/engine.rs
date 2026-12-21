@@ -5,16 +5,22 @@
 //! the persisted store, pause at a handoff, and resume after reloading the
 //! store from disk.
 
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rawmate_agent_sdk::{ApprovalGate, Tool, ToolContext, ToolError};
+use rawmate_agent_protocol::EventEnvelope;
+use rawmate_agent_sdk::{ApprovalGate, EventSink, Tool, ToolContext, ToolError};
 use rawmate_workflow::manifest::WorkflowManifest;
-use rawmate_workflow::store::{JsonFileStore, MemoryStore, RunStatus, RunStore, StepStatus};
+use rawmate_workflow::store::{
+    JsonFileStore, MemoryStore, RunStatus, RunStore, StepRecord, StepStatus, StoredRun,
+};
 use rawmate_workflow::{
-    AgentRunRequest, AgentRunResult, AgentRunner, AgentRunnerError, EngineConfig, ToolInvoker,
-    WorkflowEngine, WorkflowManifestJson,
+    AgentRunRequest, AgentRunResult, AgentRunner, AgentRunnerError, EngineConfig, ErrorClass,
+    ToolInvoker, WorkflowEngine, WorkflowManifestJson,
 };
 use serde_json::{json, Value};
 
@@ -231,6 +237,218 @@ fn steps_json(steps: Value) -> Value {
 
 fn calls(tool: &ScriptedTool) -> usize {
     tool.calls()
+}
+
+// ---------------------------------------------------------------- approval-gated order doubles
+
+/// Records every event the engine emits so approval lifecycle can be asserted.
+#[derive(Clone, Debug)]
+struct RecordedEvent {
+    event_type: String,
+    payload: Value,
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<RecordedEvent>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// First event whose step-lifecycle payload has the given status.
+    fn event(&self, status: &str) -> Option<RecordedEvent> {
+        self.events
+            .lock()
+            .expect("events lock poisoned")
+            .iter()
+            .find(|event| event.payload.get("status").and_then(Value::as_str) == Some(status))
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl EventSink for RecordingSink {
+    async fn emit(&self, event: EventEnvelope) -> Result<(), String> {
+        self.events
+            .lock()
+            .expect("events lock poisoned")
+            .push(RecordedEvent {
+                event_type: event.event_type,
+                payload: event.payload,
+            });
+        Ok(())
+    }
+}
+
+/// Deterministic order-drafter: echoes the awarded quote into a draft. It never
+/// prices anything itself, so a write can only carry the award's numbers.
+fn order_agent(calls: Arc<AtomicUsize>) -> Arc<dyn AgentRunner> {
+    Arc::new(FnAgent {
+        f: Arc::new(move |request: AgentRunRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let quote = request.input.get("quote").cloned().unwrap_or(Value::Null);
+            Ok(AgentRunResult {
+                output: json!({ "draft_id": "DRAFT-1", "quote": quote }),
+                structured: None,
+            })
+        }),
+    })
+}
+
+/// award -> draft (gated agent_run) -> place_order (appends one JSON line).
+struct OrderRig {
+    manifest: WorkflowManifestJson,
+    award: Value,
+    quantity: i64,
+    award_tool: Arc<dyn Tool>,
+    append_tool: Arc<dyn Tool>,
+    order_path: PathBuf,
+    tmp_dir: PathBuf,
+}
+
+impl OrderRig {
+    fn new(draft_timeout_secs: Option<u64>) -> Self {
+        const QUANTITY: i64 = 4;
+        const UNIT_PRICE_MINOR: i64 = 1250;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rawmate-wf-order-{}-{}",
+            std::process::id(),
+            uuid_counter()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp order dir");
+        let order_path = tmp_dir.join("orders.jsonl");
+        // Pre-create so "zero writes" is a 0-byte file, not a missing file.
+        std::fs::write(&order_path, b"").expect("create empty order file");
+
+        let award = json!({
+            "quote_id": "Q-1001",
+            "supplier_id": "SUP-77",
+            "unit_price_minor": UNIT_PRICE_MINOR,
+            "quantity": QUANTITY,
+            "total_minor": UNIT_PRICE_MINOR * QUANTITY,
+            "currency": "USD",
+        });
+
+        let award_tool = tool("award_quote", move |args: Value| {
+            let quantity = args.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+            Ok(json!({
+                "quote_id": "Q-1001",
+                "supplier_id": "SUP-77",
+                "unit_price_minor": UNIT_PRICE_MINOR,
+                "quantity": quantity,
+                "total_minor": UNIT_PRICE_MINOR * quantity,
+                "currency": "USD",
+            }))
+        });
+
+        let append_path = order_path.clone();
+        let append_tool = tool("append_order", move |args: Value| {
+            let quote = args.get("quote").cloned().unwrap_or(Value::Null);
+            let draft_id = args
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let line = json!({ "draft_id": draft_id, "quote": quote });
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&append_path)
+                .map_err(|error| ToolError::Failed(format!("open order file: {error}")))?;
+            let mut encoded = serde_json::to_string(&line)
+                .map_err(|error| ToolError::Failed(format!("encode order: {error}")))?;
+            encoded.push('\n');
+            file.write_all(encoded.as_bytes())
+                .map_err(|error| ToolError::Failed(format!("append order: {error}")))?;
+            Ok(line)
+        });
+
+        let mut draft = json!({
+            "id": "draft",
+            "kind": "agent_run",
+            "agent": "order-drafter",
+            "input": { "quote": "{{steps.award.output}}" },
+            "requires_approval": {
+                "action": "po.create",
+                "detail_template": "Create PO for {{steps.award.output.quote_id}} at {{steps.award.output.total_minor}} minor ({{steps.award.output.unit_price_minor}} x {{inputs.quantity}})"
+            }
+        });
+        if let Some(secs) = draft_timeout_secs {
+            draft["timeout_secs"] = json!(secs);
+        }
+
+        let manifest = manifest(json!({
+            "schema_version": "0.1.0",
+            "id": "test/approval-gated-order",
+            "inputs": { "quantity": { "type": "integer", "required": true } },
+            "steps": [
+                {
+                    "id": "award",
+                    "kind": "tool_call",
+                    "tool": "award_quote",
+                    "args": { "quantity": "{{inputs.quantity}}" }
+                },
+                draft,
+                {
+                    "id": "place_order",
+                    "kind": "tool_call",
+                    "tool": "append_order",
+                    "args": {
+                        "draft_id": "{{steps.draft.output.draft_id}}",
+                        "quote": "{{steps.award.output}}"
+                    }
+                }
+            ]
+        }));
+
+        Self {
+            manifest,
+            award,
+            quantity: QUANTITY,
+            award_tool,
+            append_tool,
+            order_path,
+            tmp_dir,
+        }
+    }
+}
+
+impl Drop for OrderRig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+fn order_engine(
+    rig: &OrderRig,
+    gate: Arc<dyn ApprovalGate>,
+    sink: Arc<RecordingSink>,
+    agent_calls: Arc<AtomicUsize>,
+) -> WorkflowEngine {
+    WorkflowEngine::builder()
+        .tools(vec![rig.award_tool.clone(), rig.append_tool.clone()])
+        .agent_runner(order_agent(agent_calls))
+        .approvals(gate)
+        .events(sink)
+        .store(Arc::new(MemoryStore::new()))
+        .config(EngineConfig {
+            default_step_timeout_secs: 5,
+            ..EngineConfig::default()
+        })
+        .build()
+        .expect("engine builds")
+}
+
+fn step_record<'a>(stored: &'a StoredRun, step_id: &str) -> &'a StepRecord {
+    stored
+        .steps
+        .get(step_id)
+        .and_then(|attempts| attempts.values().max_by_key(|record| record.attempt))
+        .unwrap_or_else(|| panic!("step '{step_id}' was never recorded"))
 }
 
 // ---------------------------------------------------------------- tests
@@ -1079,6 +1297,257 @@ async fn agent_run_approval_timeout_no_input_fails_without_running_agent() {
         .as_deref()
         .unwrap_or("")
         .contains("timed out waiting for approval"));
+}
+
+#[tokio::test]
+async fn agent_run_approval_gates_order_write_before_it_happens() {
+    // ---- approve: agent runs once, gate asks once for po.create, one order
+    // write happens with the awarded quote/price, run completes.
+    {
+        let rig = OrderRig::new(None);
+        let gate = ScriptedApproval::new(vec![true]);
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = order_engine(
+            &rig,
+            gate.clone(),
+            Arc::clone(&sink),
+            Arc::clone(&agent_calls),
+        );
+
+        let outcome = engine
+            .run_manifest(&rig.manifest, json!({ "quantity": rig.quantity }))
+            .await
+            .expect("approved run completes");
+
+        assert!(outcome.success(), "unexpected failure: {outcome:?}");
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(outcome.error, None);
+        assert_eq!(
+            agent_calls.load(Ordering::SeqCst),
+            1,
+            "agent must run exactly once, after approval"
+        );
+
+        assert_eq!(outcome.outputs.get("award"), Some(&rig.award));
+        assert_eq!(
+            outcome.outputs.get("draft"),
+            Some(&json!({ "draft_id": "DRAFT-1", "quote": rig.award })),
+            "draft must be the agent output for the awarded quote"
+        );
+
+        let raw = fs::read_to_string(&rig.order_path).expect("read order file");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one order write, got {raw:?}"
+        );
+        let written: Value = serde_json::from_str(lines[0]).expect("order line is JSON");
+        assert_eq!(
+            written["quote"], rig.award,
+            "write must carry the awarded quote/price"
+        );
+        assert_eq!(written["quote"]["unit_price_minor"], 1250);
+        assert_eq!(written["quote"]["total_minor"], 5000);
+        assert_eq!(written["draft_id"], "DRAFT-1");
+        assert_eq!(
+            outcome.outputs.get("place_order"),
+            Some(&written),
+            "place_order output must be the written line"
+        );
+
+        // The gate was asked once for the exact PO action and the awarded detail.
+        assert_eq!(gate.calls(), 1);
+        let seen = gate.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "po.create");
+        assert_eq!(seen[0].1, "Create PO for Q-1001 at 5000 minor (1250 x 4)");
+
+        // Both approval lifecycle events were emitted; the decision was an approval.
+        let requested = sink
+            .event("approval_requested")
+            .expect("approval_requested event");
+        assert_eq!(
+            requested.payload.get("action").and_then(Value::as_str),
+            Some("po.create")
+        );
+        let decision = sink
+            .event("approval_decision")
+            .expect("approval_decision event");
+        assert_eq!(
+            decision.payload.get("approved").and_then(Value::as_bool),
+            Some(true),
+            "approval decision must be an approval"
+        );
+        // The engine emits approval lifecycle as step-lifecycle events under
+        // "tool.call.completed"; the status and payload carry the gate details.
+        assert_eq!(requested.event_type, "tool.call.completed");
+        assert_eq!(decision.event_type, "tool.call.completed");
+
+        let stored = engine
+            .get(&outcome.run_id)
+            .await
+            .expect("load run")
+            .expect("run exists");
+        assert_eq!(step_record(&stored, "draft").status, StepStatus::Completed);
+        assert_eq!(
+            step_record(&stored, "place_order").status,
+            StepStatus::Completed
+        );
+    } // OrderRig drop removes the temp order file/dir
+
+    // ---- deny: no agent call, no write, run Failed/ApprovalDenied, step
+    // Denied attempt 1, place_order never starts.
+    {
+        let rig = OrderRig::new(None);
+        let gate = ScriptedApproval::new(vec![false]);
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = order_engine(
+            &rig,
+            gate.clone(),
+            Arc::clone(&sink),
+            Arc::clone(&agent_calls),
+        );
+
+        let outcome = engine
+            .run_manifest(&rig.manifest, json!({ "quantity": rig.quantity }))
+            .await
+            .expect("run returns outcome");
+
+        assert!(!outcome.success());
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(outcome.failed_step.as_deref(), Some("draft"));
+        assert_eq!(outcome.error_class, Some(ErrorClass::ApprovalDenied));
+        assert_eq!(
+            agent_calls.load(Ordering::SeqCst),
+            0,
+            "agent must not run when the PO creation is denied"
+        );
+
+        assert_eq!(
+            fs::metadata(&rig.order_path)
+                .expect("order file exists")
+                .len(),
+            0,
+            "denied approval must not write the order file"
+        );
+        assert!(
+            !outcome.outputs.contains_key("draft"),
+            "denied draft must not produce output"
+        );
+        assert!(
+            !outcome.outputs.contains_key("place_order"),
+            "denied run must not place the order"
+        );
+
+        let stored = engine
+            .get(&outcome.run_id)
+            .await
+            .expect("load run")
+            .expect("run exists");
+        let record = step_record(&stored, "draft");
+        assert_eq!(record.status, StepStatus::Denied);
+        assert_eq!(record.attempt, 1);
+        assert!(
+            !stored.steps.contains_key("place_order"),
+            "place_order must not start after a denial"
+        );
+        assert_eq!(gate.calls(), 1);
+
+        let decision = sink
+            .event("approval_decision")
+            .expect("approval_decision event");
+        assert_eq!(
+            decision.payload.get("approved").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    // ---- timeout after 1s while approval is pending: no agent call, no write,
+    // run Failed/Timeout, no order/draft output, no decision.
+    {
+        let rig = OrderRig::new(Some(1));
+        let gate = PendingApproval::new();
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = order_engine(&rig, gate, Arc::clone(&sink), Arc::clone(&agent_calls));
+
+        let outcome = engine
+            .run_manifest(&rig.manifest, json!({ "quantity": rig.quantity }))
+            .await
+            .expect("run returns outcome");
+
+        assert!(!outcome.success());
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(outcome.failed_step.as_deref(), Some("draft"));
+        assert_eq!(outcome.error_class, Some(ErrorClass::Timeout));
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out waiting for approval"),
+            "unexpected error: {:?}",
+            outcome.error
+        );
+        assert_eq!(
+            agent_calls.load(Ordering::SeqCst),
+            0,
+            "agent must not run while approval is pending"
+        );
+        assert_eq!(
+            fs::metadata(&rig.order_path)
+                .expect("order file exists")
+                .len(),
+            0,
+            "approval timeout must not write the order file"
+        );
+        assert!(
+            !outcome.outputs.contains_key("draft"),
+            "timed-out draft must not produce output"
+        );
+        assert!(
+            !outcome.outputs.contains_key("place_order"),
+            "timed-out run must not place the order"
+        );
+        assert_eq!(
+            outcome.outputs.keys().cloned().collect::<Vec<_>>(),
+            vec!["award".to_string()],
+            "only the read-only award may complete; no order/draft output"
+        );
+
+        let stored = engine
+            .get(&outcome.run_id)
+            .await
+            .expect("load run")
+            .expect("run exists");
+        let record = step_record(&stored, "draft");
+        assert_eq!(record.status, StepStatus::Failed);
+        assert_eq!(record.attempt, 1);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out waiting for approval"),
+            "unexpected step error: {:?}",
+            record.error
+        );
+        assert!(
+            !stored.steps.contains_key("place_order"),
+            "place_order must not start after a timeout"
+        );
+        assert!(
+            sink.event("approval_requested").is_some(),
+            "approval was requested before the timeout"
+        );
+        assert!(
+            sink.event("approval_decision").is_none(),
+            "no decision before the step timeout"
+        );
+    }
 }
 
 #[tokio::test]
