@@ -1,0 +1,28 @@
+# RawMate OS — bundled portable configuration.
+#
+# This config uses the built-in "mock" provider: no API key, no network, and
+# deterministic canned responses. It is meant for trying the runtime and the
+# packaged directory/workflow smoke. To use your own model later, add a
+# [providers.*] section (see rawmate.toml.example or docs/), set
+# model.default_provider to that provider's name, and export the environment
+# variable named by its key_env. RawMate never stores keys in this file.
+
+[model]
+default_provider = "mock"
+default_model = "mock-1"
+
+[providers.mock]
+kind = "mock"
+
+[runtime]
+max_tool_rounds = 6
+run_timeout_secs = 60
+# Relative paths resolve under your home folder (~/.rawmate) by default.
+db_path = "rawmate.db"
+
+[directory]
+# The bundled 30,418-company snapshot is used by `rawmate directory` and by
+# the directory_search/company_profile tools. Keep this file next to data/.
+# The path is relative to the current working directory; run rawmate from the
+# package folder (or pass an absolute path).
+snapshot_path = "data/directory-snapshot.json.gz"

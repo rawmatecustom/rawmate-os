@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1.0",
+  "id": "demo/mock-echo",
+  "name": "Mock Echo",
+  "description": "Offline demo agent that echoes your message through the mock provider.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "model": {
+    "provider": "mock",
+    "model": "mock-1"
+  },
+  "tools": ["echo", "uuid"],
+  "permissions": [],
+  "events_emitted": ["agent.run.completed"],
+  "approvals": [],
+  "inputs": {
+    "message": {
+      "type": "string"
+    }
+  },
+  "outputs": {
+    "answer": {
+      "type": "string"
+    }
+  }
+}

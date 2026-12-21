@@ -1,0 +1,103 @@
+RawMate OS — START HERE
+=======================
+
+RawMate OS is a local, offline-first agent runtime for commerce. This folder is
+a portable package: it contains the prebuilt rawmate binary, a 30,418-company
+local directory snapshot, a working configuration using the built-in mock
+provider, and a small demo agent and workflow. You do not need Rust, a
+compiler, or an API key to try it.
+
+QUICK START — WINDOWS (PowerShell)
+---------------------------------
+1. Open this folder in File Explorer. Shift+right-click empty space and choose
+   "Open PowerShell window here" (or open PowerShell and cd into this folder).
+2. Run the installer:
+       .\install.ps1
+   If Windows blocks the script, run:
+       powershell -ExecutionPolicy Bypass -File .\install.ps1
+   The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
+   temporary HOME, and prints your next command.
+3. Try the demo agent:
+       .\rawmate.exe run --agent .\agents\mock-echo\agent.json "hello"
+   Check health:
+       .\rawmate.exe doctor
+   Run the packaged workflow:
+       .\rawmate.exe workflow run --config .\rawmate.toml .\workflows\demo-echo.json --input message="hello workflow"
+
+QUICK START — macOS / LINUX (Terminal)
+-------------------------------------
+1. Open Terminal in this folder.
+2. Run:
+       ./install.sh
+   If the script is not executable:
+       bash ./install.sh
+   The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
+   temporary HOME, and prints your next command.
+3. Try the demo agent:
+       ./rawmate run --agent ./agents/mock-echo/agent.json "hello"
+   Check health:
+       ./rawmate doctor
+   Run the packaged workflow:
+       ./rawmate workflow run --config ./rawmate.toml ./workflows/demo-echo.json --input message="hello workflow"
+
+WHAT THE INSTALLER DOES
+-----------------------
+- Verifies SHA256SUMS.txt for every packaged file.
+- Runs `init`, `install`, `doctor`, a directory search, a mock agent run, and
+  a workflow run in a temporary HOME/CWD, so your real ~/.rawmate is untouched.
+- Leaves the portable folder in place and prints the next command.
+- Needs no Rust, no build tools, no network, and no admin rights.
+
+DEMO STATUS
+-----------
+This build has no separate `rawmate demo` command. Instead, the installer and
+this file run the packaged directory search and two-step workflow smoke (the
+existing offline directory/workflow checks). A dedicated `rawmate demo buy`
+command is a separate feature and is not included in this package build. If a
+future build adds it, it will be documented separately.
+
+Using your own model later
+-------------------------
+The bundled config uses [providers.mock] and needs no key. To use a real
+provider, add a [providers.*] section (see rawmate.toml.example or docs/),
+set model.default_provider to that provider's name, and export the
+environment variable named by its key_env (for example OPENAI_API_KEY).
+RawMate never stores keys in rawmate.toml; keys live in environment variables.
+
+TROUBLESHOOTING
+---------------
+- Windows "running scripts is disabled" or a blocked-script warning: use the
+  `powershell -ExecutionPolicy Bypass -File .\install.ps1` command above, or
+  right-click install.ps1 > Run with PowerShell. If Windows shows "Protected
+  your PC", click "More info" > "Run anyway" only if you trust this package.
+- macOS "cannot be opened because it is from an unidentified developer":
+  run `xattr -d com.apple.quarantine ./install.sh` after reviewing it, or run
+  `bash ./install.sh`.
+- "directory: FAIL ... not found": run the commands from the package folder
+  (the bundled snapshot path is relative to the current directory), or pass
+  an absolute path with --config/--snapshot.
+- No network is required. The mock provider is deterministic and offline.
+- The installer writes only to a temporary folder during validation and to
+  the package folder for the installed config; it does not change system
+  settings.
+
+PACKAGE CONTENTS
+----------------
+rawmate.exe / rawmate             prebuilt binary (Windows x64 / Linux x64)
+rawmate.toml                      working mock-provider config
+data/directory-snapshot.json.gz   30,418-company local directory snapshot
+agents/mock-echo/                 offline demo agent (echo/uuid tools)
+workflows/demo-echo.json          two-step offline workflow smoke
+START-HERE.txt                    this file
+install.ps1 / install.sh          installers
+SHA256SUMS.txt                    checksums for every file above
+PACKAGE-INFO.txt                  build details and publishing-credentials note
+
+For maintainers: publishing this zip as a GitHub release or release asset
+requires maintainer release credentials (for example a token with release
+permissions or signing credentials). This package build does not publish,
+deploy, upload, or apply migrations.
+
+Checksums: the installer verifies SHA256SUMS.txt. To check manually:
+  Windows:      Get-FileHash -Algorithm SHA256 .\rawmate.exe
+  macOS/Linux:  shasum -a 256 rawmate    (or: sha256sum rawmate)
