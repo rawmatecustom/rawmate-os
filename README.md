@@ -35,6 +35,10 @@ rawmate doctor
 # Run an agent
 rawmate run --agent agents/examples/hello-buyer/agent.json \
   "Find me a sustainable packaging supplier in Vietnam"
+
+# Offline mock purchase (no key/network): discover -> award -> approval ->
+# order -> deliver -> return/refund
+rawmate demo buy --snapshot data/directory-snapshot.json.gz --json
 ```
 
 Offline by default: runs, events, and history persist to local SQLite
@@ -52,16 +56,18 @@ Buyers can use a prebuilt portable package instead of building from source:
    macOS/Linux: run `./install.sh`.
 3. The installer verifies checksums, runs the offline smoke test in a clean
    temporary HOME, and prints the next command.
+4. Try the mock purchase:
+       rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --json
+   This is fully offline; supplier records come from the snapshot, while quotes,
+   orders, delivery, and refunds are mock. Deny the award with
+   `--decision deny` (exit 2, no order). Approve exits 0.
 
 The package includes the prebuilt binary, a mock-provider `rawmate.toml`, the
 30,418-company snapshot, a mock agent, and a workflow smoke. No Rust, API key,
-or network is needed. The installer runs the packaged directory + workflow
-smoke; this build has no separate `rawmate demo` command (demo mode is a
-separate feature). See `packaging/README-PACKAGING.md` and the package's
-`START-HERE.txt`.
-
-The Windows and Linux x64 packages are built/tested in this workspace; the
-macOS installer is provided, but no macOS binary was built here.
+or network is needed. The Windows package is rebuilt from merged `main` and
+includes `rawmate demo buy`. The Linux zip still needs a Linux build (the
+available musl target lacks a cross-linker), and no macOS binary was built.
+See `packaging/README-PACKAGING.md` and the package's `START-HERE.txt`.
 
 ## Directory tools (local snapshot)
 

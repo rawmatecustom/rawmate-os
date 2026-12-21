@@ -76,6 +76,8 @@ cargo build --release --locked -p rawmate-cli
 ```
 
 No macOS binary was built here (no macOS toolchain/SDK in this environment).
+The Linux zip currently in `dist/` is the earlier pre-demo build; rebuild it
+with a Linux toolchain before publishing it as current.
 
 ## Installer behavior
 

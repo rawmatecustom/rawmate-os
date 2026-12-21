@@ -151,13 +151,11 @@ keep the temp folder for diagnosis and print its path.
 
 ## Demo status and limitations
 
-- The packaged binary is from `main` at `4bb395d` and has no `demo` command.
-  The installer therefore runs the packaged directory + workflow smoke and
-  prints a note that a dedicated `rawmate demo buy` command is separate. A
-  separate `demo/buy-mock-workflow` branch (`b9d7980`) adds that command, but
-  it is not on `main` and is not in this package.
-- macOS: `install.sh`/`package.sh` are bash and syntax-checked, but no macOS
-  binary was built and the installer was not executed on macOS.
+- The Windows package was rebuilt from merged `main` at `19bed45` and includes
+  `rawmate demo buy` (mock purchase, approval gate, delivery, refund).
+- The Linux zip currently in `dist/` is the earlier pre-demo build. A Linux
+  toolchain/cross-linker is still needed to rebuild it with the demo binary;
+  macOS has no built binary or installer execution.
 - The Linux binary is dynamically linked against glibc (Ubuntu 26.04), not
   static/musl; very old or musl-based distros may not run it.
 - No code signing or notarization is included. SmartScreen/Gatekeeper may warn;
@@ -167,3 +165,20 @@ keep the temp folder for diagnosis and print its path.
 - Publishing/uploading a GitHub release or asset, signing, or notarizing
   requires maintainer release credentials. This work did not push, deploy,
   publish, or apply migrations.
+
+## Rebuilt Windows package with demo (19bed45)
+
+`packaging/package.sh` was fixed for MSYS paths: Python now receives a
+`cygpath -w` Windows path instead of `/c/...`, which previously caused
+`FileNotFoundError` when creating the zip.
+
+- Windows zip: `dist/RawMate-OS-0.1.0-windows-x64.zip`, 10,958,968 bytes,
+  SHA-256 `d92c0da1126b2fe2bac55f12d0644c9194d2e4650f68fd1094717117b34fdad7`.
+- Extracted to a clean folder: `sha256sum -c SHA256SUMS.txt` all OK.
+- `rawmate.exe demo buy --snapshot data/directory-snapshot.json.gz --json`:
+  exit 0, status `completed`, awarded `$20200.00`, refunded `$215.00`,
+  net `$19985.00`, empty stderr.
+- Same command with `--decision deny --json`: exit 2, status
+  `approval_denied`, null order/delivery/refund, empty stderr.
+- The installer still runs the directory/workflow smoke; the demo is a separate
+  documented command.
