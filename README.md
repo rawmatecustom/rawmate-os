@@ -170,6 +170,29 @@ come last with their reasons); `--all` returns it unpaginated. Without
 `--snapshot` it falls back to `[directory] snapshot_path` or
 `RAWMATE_DIRECTORY_SNAPSHOT`, like `rawmate directory`.
 
+## Mock purchase demo (offline, deterministic)
+
+`rawmate demo buy` walks a buyer through one scripted purchase using the local
+snapshot and the existing directory/approval/emit tools: discover suppliers,
+shortlist, quote, award behind an approval gate, create an order, deliver it,
+and process one return/refund. Supplier records are real snapshot rows; the
+quote/award/order/delivery/return/refund are explicitly labeled mock objects.
+No LLM, network tool, Supabase sync, or paid API is used.
+
+```sh
+rawmate demo buy --snapshot data/directory-snapshot.json.gz
+rawmate demo buy --snapshot data/directory-snapshot.json.gz --json
+rawmate demo buy --snapshot data/directory-snapshot.json.gz --decision deny --json  # exit 2
+rawmate demo buy --snapshot data/directory-snapshot.json.gz --decision prompt        # interactive y/N
+```
+
+Exit codes: `0` completed, `2` approval denied/aborted (no order created),
+`1` tool/IO/config error. `--decision approve|deny` scripts the single human
+decision for deterministic CI runs; `--decision prompt` uses the real CLI gate.
+See [docs/DEMO_BUY.md](docs/DEMO_BUY.md) for the step table, output excerpt,
+mock-vs-real boundaries, and test coverage. The command is covered by 6
+integration tests (including the real 30,418-company snapshot when present).
+
 ## Installation and sync
 
 Each install gets a local identity (`rawmate install`; also created
