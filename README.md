@@ -70,6 +70,30 @@ not configured" error instead of returning empty results. Searches are
 deterministic and read only the snapshot — no companies, prices, or contacts
 are invented.
 
+### Snapshot download (local, gated)
+
+```sh
+# download (new file): no approval prompt
+rawmate directory-download --url https://example.com/dir.json.gz --dest data/directory-snapshot.json.gz
+
+# download with pinned checksum (recommended)
+rawmate directory-download --url https://example.com/dir.json.gz --dest data/directory-snapshot.json.gz --sha256 <hex>
+
+# overwrite existing file: requires interactive approval (or fails closed with --yes)
+rawmate directory-download --url https://example.com/dir.json.gz --dest data/directory-snapshot.json.gz
+
+# delete local snapshot: requires interactive approval
+rawmate directory-delete --path data/directory-snapshot.json.gz
+```
+
+Downloads are size-limited (default 512 MiB, `--max-bytes`), checksum-verified
+(`--sha256` or `<url>.sha256` sidecar unless `--no-sidecar`), written to a temp
+file, fsynced, and atomically renamed into place. A failed/oversized/bad-checksum
+download leaves no partial destination. Overwrite/delete are consequential actions
+and go through the approval gate (`directory.snapshot.overwrite`,
+`directory.snapshot.delete`); `--yes` denies them (fail-closed). Approval waits
+`RAWMATE_APPROVAL_TIMEOUT_SECS` seconds (default 30) before denying.
+
 ### Live-directory acceptance harness (Phase 6)
 
 `scripts/live_directory_acceptance.py` is the repeatable acceptance gate for

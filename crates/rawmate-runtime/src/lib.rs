@@ -174,6 +174,31 @@ mod tests {
         assert!(!stored[0].payload.to_string().contains(SECRET));
         assert!(!stored[0].provenance.to_string().contains(SECRET));
     }
+
+    #[test]
+    fn approval_timeout_uses_env_and_falls_back() {
+        std::env::remove_var("RAWMATE_APPROVAL_TIMEOUT_SECS");
+        assert_eq!(super::approval_timeout(), Duration::from_secs(30));
+
+        std::env::set_var("RAWMATE_APPROVAL_TIMEOUT_SECS", "7");
+        assert_eq!(super::approval_timeout(), Duration::from_secs(7));
+
+        std::env::set_var("RAWMATE_APPROVAL_TIMEOUT_SECS", "0");
+        assert_eq!(super::approval_timeout(), Duration::from_secs(30));
+
+        std::env::set_var("RAWMATE_APPROVAL_TIMEOUT_SECS", "nope");
+        assert_eq!(super::approval_timeout(), Duration::from_secs(30));
+        std::env::remove_var("RAWMATE_APPROVAL_TIMEOUT_SECS");
+    }
+
+    #[tokio::test]
+    async fn deny_all_approvals_is_fail_closed() {
+        let gate = super::DenyAllApprovals;
+        let ok = gate
+            .request("directory.snapshot.delete", "delete /tmp/x")
+            .await;
+        assert!(!ok);
+    }
 }
 
 /// Default time a CLI approval waits for a line on stdin before denying.

@@ -998,4 +998,167 @@ mod tests {
         assert!(opts.fetch_sidecar_checksum);
         assert!(opts.sha256.is_none());
     }
+
+    async fn spawn_http_response(status: &str, content_type: &str, body: Vec<u8>) -> String {
+        use tokio::io::AsyncWriteExt;
+        let status = status.to_string();
+        let content_type = content_type.to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        format!("http://{addr}/snapshot.json")
+    }
+
+    #[tokio::test]
+    async fn download_snapshot_writes_atomically_and_verifies_checksum() {
+        let body = b"{\"version\":1,\"companies\":[]}".to_vec();
+        use sha2::Digest;
+        let digest = hex::encode(sha2::Sha256::digest(&body));
+        let url = spawn_http_response("200 OK", "application/json", body.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-dir-dl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snapshot.json");
+        let opts = DownloadOptions {
+            max_bytes: 1024 * 1024,
+            sha256: Some(digest.clone()),
+            fetch_sidecar_checksum: false,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let out = DirectoryIndex::download_snapshot(&url, &dest, &opts)
+            .await
+            .unwrap();
+        assert_eq!(out.bytes, body.len() as u64);
+        assert_eq!(out.sha256, digest);
+        assert!(out.checksum_verified);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // temp file cleaned up (atomic rename moved it)
+        assert!(!temp_path_for(&dest).exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn download_snapshot_rejects_oversize_and_leaves_no_dest() {
+        let body = vec![b'x'; 128];
+        let url = spawn_http_response("200 OK", "application/octet-stream", body).await;
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-dir-dl-big-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snapshot.json");
+        let opts = DownloadOptions {
+            max_bytes: 64,
+            sha256: None,
+            fetch_sidecar_checksum: false,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let err = DirectoryIndex::download_snapshot(&url, &dest, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            DirectoryError::TooLarge { max, .. } => assert_eq!(max, 64),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(!dest.exists(), "oversize download must not create dest");
+        assert!(
+            !temp_path_for(&dest).exists(),
+            "oversize download must remove temp file"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn download_snapshot_rejects_checksum_mismatch_and_leaves_no_dest() {
+        let body = b"{\"version\":1,\"companies\":[]}".to_vec();
+        let url = spawn_http_response("200 OK", "application/json", body).await;
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-dir-dl-badsum-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snapshot.json");
+        let opts = DownloadOptions {
+            max_bytes: 1024 * 1024,
+            sha256: Some("0".repeat(64)),
+            fetch_sidecar_checksum: false,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let err = DirectoryIndex::download_snapshot(&url, &dest, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            DirectoryError::Checksum { message } => assert!(message.contains("mismatch")),
+            other => panic!("expected Checksum, got {other:?}"),
+        }
+        assert!(!dest.exists(), "checksum failure must not create dest");
+        assert!(
+            !temp_path_for(&dest).exists(),
+            "checksum failure must remove temp file"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn download_snapshot_rejects_http_error_status() {
+        let url = spawn_http_response("404 Not Found", "text/plain", b"nope".to_vec()).await;
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-dir-dl-404-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snapshot.json");
+        let opts = DownloadOptions {
+            max_bytes: 1024,
+            sha256: None,
+            fetch_sidecar_checksum: false,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let err = DirectoryIndex::download_snapshot(&url, &dest, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            DirectoryError::Download { message, .. } => assert!(message.contains("404")),
+            other => panic!("expected Download error, got {other:?}"),
+        }
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
