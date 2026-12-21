@@ -166,19 +166,20 @@ keep the temp folder for diagnosis and print its path.
   requires maintainer release credentials. This work did not push, deploy,
   publish, or apply migrations.
 
-## Rebuilt Windows package with demo (19bed45)
+## Rebuilt Windows package with demo (b08ba06)
 
 `packaging/package.sh` was fixed for MSYS paths: Python now receives a
 `cygpath -w` Windows path instead of `/c/...`, which previously caused
 `FileNotFoundError` when creating the zip.
 
-- Windows zip: `dist/RawMate-OS-0.1.0-windows-x64.zip`, 10,958,968 bytes,
-  SHA-256 `d92c0da1126b2fe2bac55f12d0644c9194d2e4650f68fd1094717117b34fdad7`.
+- Windows zip: `dist/RawMate-OS-0.1.0-windows-x64.zip`, 10,958,982 bytes,
+  SHA-256 `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`.
 - Extracted to a clean folder: `sha256sum -c SHA256SUMS.txt` all OK.
-- `rawmate.exe demo buy --snapshot data/directory-snapshot.json.gz --json`:
-  exit 0, status `completed`, awarded `$20200.00`, refunded `$215.00`,
-  net `$19985.00`, empty stderr.
+- `rawmate.exe demo buy --config rawmate.toml --json`: exit 0, status
+  `completed`, awarded `$20200.00`, refunded `$215.00`, net `$19985.00`,
+  empty stderr.
 - Same command with `--decision deny --json`: exit 2, status
   `approval_denied`, null order/delivery/refund, empty stderr.
+- `rawmate.exe doctor --config rawmate.toml`: directory OK (30,418 companies).
 - The installer still runs the directory/workflow smoke; the demo is a separate
   documented command.
