@@ -19,9 +19,9 @@ signing credentials).
    a directory search, a mock agent run, and a workflow run in a temporary
    HOME/CWD, then prints the next command.
 5. Try the mock purchase:
-       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --json
+       ./rawmate demo buy --config ./rawmate.toml --snapshot ./data/directory-snapshot.json.gz --json
    This is fully offline and uses mock commercial data. Deny the award with:
-       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --decision deny --json
+       ./rawmate demo buy --config ./rawmate.toml --snapshot ./data/directory-snapshot.json.gz --decision deny --json
    Approve exits 0; deny exits 2 and stops before an order.
 6. Try the bundled mock agent/workflow:
        ./rawmate run --agent ./agents/mock-echo/agent.json "hello"

@@ -18,9 +18,9 @@ QUICK START — WINDOWS (PowerShell)
    The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
    temporary HOME, and prints your next command.
 3. Try the mock purchase:
-       .awmate.exe demo buy --snapshot .\data\directory-snapshot.json.gz --json
+       .\rawmate.exe demo buy --config .\rawmate.toml --snapshot .\data\directory-snapshot.json.gz --json
    This is fully offline and uses mock commercial data. Deny the award with:
-       .awmate.exe demo buy --snapshot .\data\directory-snapshot.json.gz --decision deny --json
+       .\rawmate.exe demo buy --config .\rawmate.toml --snapshot .\data\directory-snapshot.json.gz --decision deny --json
    The approve run exits 0; the deny run exits 2 and stops before an order.
 4. Try the demo agent:
        .awmate.exe run --agent .\agents\mock-echo\agent.json "hello"
@@ -39,9 +39,9 @@ QUICK START — macOS / LINUX (Terminal)
    The installer checks SHA256SUMS.txt, runs a clean offline smoke test in a
    temporary HOME, and prints your next command.
 3. Try the mock purchase:
-       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --json
+       ./rawmate demo buy --config ./rawmate.toml --snapshot ./data/directory-snapshot.json.gz --json
    This is fully offline and uses mock commercial data. Deny the award with:
-       ./rawmate demo buy --snapshot ./data/directory-snapshot.json.gz --decision deny --json
+       ./rawmate demo buy --config ./rawmate.toml --snapshot ./data/directory-snapshot.json.gz --decision deny --json
    The approve run exits 0; the deny run exits 2 and stops before an order.
 4. Try the demo agent:
        ./rawmate run --agent ./agents/mock-echo/agent.json "hello"
