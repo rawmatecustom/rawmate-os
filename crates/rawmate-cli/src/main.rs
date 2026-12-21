@@ -12,7 +12,7 @@ use rawmate_agent_protocol::{
 };
 use rawmate_agent_sdk::{ApprovalGate, EventSink};
 use rawmate_config::Config;
-use rawmate_directory::{company_json, DirectoryIndex, SearchQuery};
+use rawmate_directory::{company_json, DirectoryIndex, DownloadOptions, SearchQuery};
 use rawmate_events::{sync_from_config, EventSync};
 use rawmate_memory::Memory;
 use rawmate_runtime::{
@@ -125,6 +125,30 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Download a directory snapshot to a local path (checksum + size limited)
+    DirectoryDownload {
+        /// HTTP(S) URL of the snapshot (.json or .json.gz)
+        #[arg(long)]
+        url: String,
+        /// Destination path (an existing file requires approval)
+        #[arg(long)]
+        dest: PathBuf,
+        /// Expected SHA-256 hex digest; if omitted, tries <url>.sha256 sidecar
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Do not fetch the <url>.sha256 sidecar when --sha256 is not set
+        #[arg(long)]
+        no_sidecar: bool,
+        /// Maximum download size in bytes (default: 536870912 / 512 MiB)
+        #[arg(long, default_value_t = rawmate_directory::DEFAULT_MAX_SNAPSHOT_BYTES)]
+        max_bytes: u64,
+    },
+    /// Delete a local directory snapshot file (requires approval)
+    DirectoryDelete {
+        /// Snapshot file path to delete
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Create or show the local installation identity
     Install,
     /// Run the reference ingest server (local Phase 2b stub)
@@ -221,6 +245,17 @@ async fn main() -> Result<()> {
             };
             cmd_directory(&cfg, args, profile)?
         }
+        Command::DirectoryDownload {
+            url,
+            dest,
+            sha256,
+            no_sidecar,
+            max_bytes,
+        } => {
+            cmd_directory_download(&cfg, &url, &dest, sha256, no_sidecar, max_bytes, cli.yes)
+                .await?
+        }
+        Command::DirectoryDelete { path } => cmd_directory_delete(&path, cli.yes).await?,
         Command::Sync => cmd_sync(&cfg).await?,
         Command::Install => cmd_install(&cfg)?,
         Command::Server { port } => cmd_server(port).await?,
@@ -481,6 +516,92 @@ struct DirectoryQuery {
     company_type: Option<String>,
     limit: u32,
     offset: u32,
+}
+
+async fn cmd_directory_download(
+    _cfg: &Config,
+    url: &str,
+    dest: &Path,
+    sha256: Option<String>,
+    no_sidecar: bool,
+    max_bytes: u64,
+    yes_flag: bool,
+) -> Result<()> {
+    // Consequential action: overwriting an existing snapshot requires explicit approval.
+    if dest.exists() {
+        let approvals: Arc<dyn ApprovalGate> = if yes_flag {
+            Arc::new(DenyAllApprovals)
+        } else {
+            Arc::new(CliApprovalGate)
+        };
+        let action = "directory.snapshot.overwrite";
+        let detail = format!(
+            "Download snapshot from {url} and overwrite existing file {} (max_bytes={max_bytes}).",
+            dest.display()
+        );
+        let approved = approvals.request(action, &detail).await;
+        if !approved {
+            anyhow::bail!(
+                "approval denied for {action}; snapshot was not downloaded or overwritten"
+            );
+        }
+    }
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create snapshot directory {}", parent.display()))?;
+        }
+    }
+
+    let opts = DownloadOptions {
+        max_bytes,
+        sha256,
+        fetch_sidecar_checksum: !no_sidecar,
+        timeout: Duration::from_secs(120),
+    };
+    let out = DirectoryIndex::download_snapshot(url, dest, &opts)
+        .await
+        .with_context(|| format!("download directory snapshot from {url}"))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "path": out.path,
+            "bytes": out.bytes,
+            "sha256": out.sha256,
+            "checksum_verified": out.checksum_verified,
+            "max_bytes": max_bytes,
+        }))?
+    );
+    Ok(())
+}
+
+async fn cmd_directory_delete(path: &Path, yes_flag: bool) -> Result<()> {
+    if !path.exists() {
+        anyhow::bail!("directory snapshot not found: {}", path.display());
+    }
+    let approvals: Arc<dyn ApprovalGate> = if yes_flag {
+        Arc::new(DenyAllApprovals)
+    } else {
+        Arc::new(CliApprovalGate)
+    };
+    let action = "directory.snapshot.delete";
+    let detail = format!("Delete local directory snapshot {}", path.display());
+    let approved = approvals.request(action, &detail).await;
+    if !approved {
+        anyhow::bail!("approval denied for {action}; snapshot was not deleted");
+    }
+    std::fs::remove_file(path)
+        .with_context(|| format!("delete directory snapshot {}", path.display()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "deleted": path,
+        }))?
+    );
+    Ok(())
 }
 
 fn cmd_directory(cfg: &Config, query: DirectoryQuery, profile: Option<String>) -> Result<()> {
@@ -1077,6 +1198,64 @@ mod tests {
         );
         assert!(stored_payload.contains("[REDACTED]"), "{stored_payload}");
         assert!(stored_payload.contains("hello"), "{stored_payload}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn directory_delete_denies_when_yes_flag_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-cli-del-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.json");
+        std::fs::write(&path, "{}").unwrap();
+
+        let err = cmd_directory_delete(&path, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("approval denied"), "{err}");
+        assert!(err.contains("directory.snapshot.delete"), "{err}");
+        assert!(path.exists(), "denied delete must not remove file");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn directory_download_denies_overwrite_when_yes_flag_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-cli-dl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snapshot.json");
+        std::fs::write(&dest, "original").unwrap();
+
+        let err = cmd_directory_download(
+            &Config::default(),
+            "http://127.0.0.1:9/nope.json",
+            &dest,
+            None,
+            true,
+            1024,
+            true,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("approval denied"), "{err}");
+        assert!(err.contains("directory.snapshot.overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
 
         std::fs::remove_dir_all(&dir).ok();
     }

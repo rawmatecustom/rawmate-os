@@ -69,6 +69,26 @@ prices, or contacts.
 - Caveat: the roadmap's gate rule is not being followed literally; Phase 2/3
   stubs and Phase 6 tools landed before Phase 1 acceptance and P0.2.
 
+## Approval and snapshot safety (Phase 5)
+
+- `RAWMATE_APPROVAL_TIMEOUT_SECS` controls how long the interactive CLI approval
+  gate waits for a stdin response. Default is 30 seconds. Invalid or `0` values
+  fall back to 30 seconds. Timeout, EOF, read errors, and any answer other than
+  `y`/`yes` are treated as denial (fail-closed).
+- Consequential snapshot actions require explicit approval:
+  - `directory.snapshot.overwrite` — downloading a snapshot over an existing file.
+  - `directory.snapshot.delete` — deleting a local snapshot file.
+  The CLI uses `CliApprovalGate` for interactive runs and `DenyAllApprovals` when
+  `--yes` is passed (non-interactive), so `--yes` cannot silently approve
+  destructive snapshot actions.
+- `rawmate directory-download --url <URL> --dest <PATH> [--sha256 <HEX>] [--max-bytes N] [--no-sidecar]`
+  downloads a snapshot through `DirectoryIndex::download_snapshot`: size cap
+  (default 512 MiB), optional SHA-256 pin or `<url>.sha256` sidecar verification,
+  temp-file write, fsync, checksum check, then atomic rename into place. Failed
+  downloads remove the temp file and never leave a partial destination.
+- `rawmate directory-delete --path <PATH>` deletes a local snapshot only after
+  approval.
+
 ## Work log
 
 ### 2026-12-16 — docs xcheck (AGENTS.md vs code)

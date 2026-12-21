@@ -95,6 +95,11 @@ Phase 0 deliverable. Two halves: (A) what security/privacy controls exist today,
 - **Approval gates:** consequential external actions (send email/WhatsApp,
   accept quote, commit spend) require explicit user approval — enforced in the
   runtime, not just prompt-level. Research agents get no send permissions.
+- Local snapshot overwrite/delete are gated in the CLI via the runtime approval
+  gate (`directory.snapshot.overwrite`, `directory.snapshot.delete`). The gate is
+  fail-closed: deny/timeout/EOF/non-`y` => denied. `--yes` selects deny-all for
+  these destructive actions. Interactive timeout is `RAWMATE_APPROVAL_TIMEOUT_SECS`
+  (default 30s).
 
 ### Data governance
 - Visibility classes per EVENT_SPECIFICATION §3; `public` promotion goes through

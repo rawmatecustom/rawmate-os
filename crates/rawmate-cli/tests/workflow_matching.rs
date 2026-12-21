@@ -172,6 +172,26 @@ const AGENT_RUN_MANIFEST: &str = r#"{
   ]
 }"#;
 
+const AGENT_APPROVAL_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "e2e/agent-approval",
+  "inputs": { "message": { "type": "string" } },
+  "steps": [
+    {
+      "id": "think",
+      "kind": "agent_run",
+      "agent": "e2e/worker",
+      "input": { "message": "{{inputs.message}}" },
+      "timeout_secs": 30,
+      "requires_approval": {
+        "action": "agent.run",
+        "detail_template": "Run agent for {{inputs.message}}"
+      }
+    },
+    { "id": "echo", "kind": "tool_call", "tool": "echo", "args": { "text": "{{steps.think.output.answer}}" } }
+  ]
+}"#;
+
 const AGENT_RUN_MISSING_AGENT_MANIFEST: &str = r#"{
   "schema_version": "0.1.0",
   "id": "e2e/agent-missing",
@@ -356,6 +376,117 @@ fn workflow_run_executes_agent_run_with_mock_provider() {
         json!("mock response: hello")
     );
     assert!(agent.exists());
+}
+
+#[test]
+fn workflow_agent_run_approval_allow_runs_and_projects_output() {
+    let fx = Fixture::new_mock("agent-approval-allow");
+    fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_APPROVAL_MANIFEST);
+    let store = fx.store("store");
+    let agents = fx.dir.join("agents");
+
+    let output = fx.run_with_stdin(
+        &[
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "message=hello",
+            "--agents-dir",
+            agents.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        "y\n",
+    );
+    let summary = fx.json(&output);
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["failed_step"], Value::Null);
+    assert_eq!(
+        summary["outputs"]["think"]["answer"],
+        json!("mock response: hello")
+    );
+    assert_eq!(summary["outputs"]["think"]["provider"], json!("mock"));
+    assert_eq!(summary["outputs"]["think"]["model"], json!("mock-1"));
+    assert!(
+        summary["outputs"]["think"].get("run_id").is_none(),
+        "sub-run id leaked into step output: {}",
+        summary["outputs"]["think"]
+    );
+    assert_eq!(
+        summary["outputs"]["echo"]["echo"],
+        json!("mock response: hello")
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("agent.run"),
+        "prompt missing action: {stderr}"
+    );
+    assert!(
+        stderr.contains("Run agent for hello"),
+        "prompt missing templated detail: {stderr}"
+    );
+    assert!(
+        stderr.contains("Approve?"),
+        "prompt missing question: {stderr}"
+    );
+}
+
+#[test]
+fn workflow_agent_run_approval_no_input_denies_without_running_agent() {
+    let fx = Fixture::new_mock("agent-approval-no-input");
+    fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_APPROVAL_MANIFEST);
+    let store = fx.store("store");
+    let agents = fx.dir.join("agents");
+
+    // An empty piped stdin reaches EOF immediately: fail closed, never run the
+    // agent, and never fabricate output for the later template.
+    let output = fx.run_with_stdin(
+        &[
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "message=hello",
+            "--agents-dir",
+            agents.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "think");
+    assert_eq!(summary["error_class"], "approval_denied");
+    assert!(summary["error"]
+        .as_str()
+        .unwrap()
+        .contains("approval denied"));
+    assert!(summary["outputs"].get("think").is_none());
+    assert!(summary["outputs"].get("echo").is_none());
+
+    let status = fx.json(&fx.run(&[
+        "workflow",
+        "status",
+        summary["run_id"].as_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["steps"]["think"]["status"], "denied");
+    assert_eq!(status["steps"]["think"]["attempt"], 1);
+    assert_eq!(status["steps"]["echo"], Value::Null);
 }
 
 #[test]
@@ -676,6 +807,35 @@ fn workflow_yes_denies_all_approvals_without_prompting() {
         !stderr.contains("Approve?"),
         "--yes must deny non-interactively, not prompt: {stderr}"
     );
+}
+
+#[test]
+fn workflow_approval_eof_no_input_denies_deterministically() {
+    let fx = Fixture::new("approval-eof");
+    let manifest = fx.file("workflow.json", APPROVAL_MANIFEST);
+    let store = fx.store("store");
+
+    // Closed/empty stdin => EOF on read_line => treated as denial.
+    let output = fx.run_with_stdin(
+        &[
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "id=cust-1",
+            "--input",
+            "customer=Acme",
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_step"], "guard");
+    assert_eq!(summary["error_class"], "approval_denied");
+    assert!(summary["outputs"].get("after").is_none());
 }
 
 #[test]

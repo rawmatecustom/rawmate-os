@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rawmate_agent_sdk::{Tool, ToolContext, ToolError};
+use rawmate_agent_sdk::{ApprovalGate, Tool, ToolContext, ToolError};
 use rawmate_workflow::manifest::WorkflowManifest;
-use rawmate_workflow::store::{JsonFileStore, RunStatus};
+use rawmate_workflow::store::{JsonFileStore, MemoryStore, RunStatus, RunStore, StepStatus};
 use rawmate_workflow::{
     AgentRunRequest, AgentRunResult, AgentRunner, AgentRunnerError, EngineConfig, ToolInvoker,
     WorkflowEngine, WorkflowManifestJson,
@@ -128,6 +128,73 @@ impl AgentRunner for FnAgent {
         request: AgentRunRequest,
     ) -> Result<AgentRunResult, AgentRunnerError> {
         (self.f)(request)
+    }
+}
+
+/// Gate that answers from a fixed script and records what the human saw.
+struct ScriptedApproval {
+    decisions: Arc<Mutex<Vec<bool>>>,
+    calls: Arc<AtomicUsize>,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ScriptedApproval {
+    fn new(decisions: Vec<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            decisions: Arc::new(Mutex::new(decisions)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<(String, String)> {
+        self.seen.lock().expect("seen lock poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl ApprovalGate for ScriptedApproval {
+    async fn request(&self, action: &str, detail: &str) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .expect("seen lock poisoned")
+            .push((action.to_string(), detail.to_string()));
+        let mut decisions = self.decisions.lock().expect("decisions lock poisoned");
+        if decisions.is_empty() {
+            false
+        } else {
+            decisions.remove(0)
+        }
+    }
+}
+
+/// Gate that never answers, so cancellation can be observed while pending.
+struct PendingApproval {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PendingApproval {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ApprovalGate for PendingApproval {
+    async fn request(&self, _action: &str, _detail: &str) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<bool>().await
     }
 }
 
@@ -612,6 +679,406 @@ async fn agent_run_and_delay_steps() {
         outcome.outputs.get("a"),
         Some(&json!({ "greeting": "hello Ada" }))
     );
+}
+
+#[tokio::test]
+async fn agent_run_approval_allow_executes_agent_with_stable_output() {
+    let gate = ScriptedApproval::new(vec![true, true]);
+    let runner = Arc::new(FnAgent {
+        f: Arc::new(|request: AgentRunRequest| {
+            Ok(AgentRunResult {
+                output: json!({
+                    "answer": request.input.get("message").cloned().unwrap_or(Value::Null),
+                    "steps": [],
+                    "model": "mock-1",
+                    "provider": "mock",
+                }),
+                structured: None,
+            })
+        }),
+    });
+    let wf = manifest(json!({
+        "schema_version": "0.1.0",
+        "id": "test/agent-approval-allow",
+        "inputs": { "name": { "type": "string" } },
+        "steps": [{
+            "id": "think",
+            "kind": "agent_run",
+            "agent": "greeter",
+            "input": { "message": "{{inputs.name}}" },
+            "requires_approval": {
+                "action": "agent.run",
+                "detail_template": "Run agent for {{inputs.name}}"
+            }
+        }]
+    }));
+
+    let engine = WorkflowEngine::builder()
+        .agent_runner(runner)
+        .approvals(gate.clone())
+        .build()
+        .expect("engine builds");
+
+    let first = engine
+        .run_manifest(&wf, json!({ "name": "Ada" }))
+        .await
+        .expect("approved run completes");
+    let second = engine
+        .run_manifest(&wf, json!({ "name": "Ada" }))
+        .await
+        .expect("approved run repeats");
+
+    assert!(first.success(), "unexpected failure: {first:?}");
+    assert!(second.success(), "unexpected failure: {second:?}");
+    assert_eq!(
+        first.outputs, second.outputs,
+        "outputs must be deterministic"
+    );
+    assert_eq!(
+        first.outputs.get("think"),
+        Some(&json!({
+            "answer": "Ada",
+            "steps": [],
+            "model": "mock-1",
+            "provider": "mock",
+        }))
+    );
+    assert_eq!(gate.calls(), 2);
+    assert_eq!(
+        gate.seen(),
+        vec![
+            ("agent.run".into(), "Run agent for Ada".into()),
+            ("agent.run".into(), "Run agent for Ada".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn agent_run_approval_deny_does_not_run_agent_or_retry() {
+    let gate = ScriptedApproval::new(vec![false]);
+    let agent_calls = Arc::new(AtomicUsize::new(0));
+    let agent_calls_in_runner = Arc::clone(&agent_calls);
+    let runner = Arc::new(FnAgent {
+        f: Arc::new(move |_request: AgentRunRequest| {
+            agent_calls_in_runner.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                output: json!({ "answer": "must not run" }),
+                structured: None,
+            })
+        }),
+    });
+    let wf = manifest(steps_json(json!([
+        {
+            "id": "think",
+            "kind": "agent_run",
+            "agent": "greeter",
+            "input": { "message": "hi" },
+            "retry": { "max_attempts": 3, "backoff_ms": [0], "retry_on": ["approval_denied"] },
+            "requires_approval": { "action": "agent.run", "detail_template": "Run agent" }
+        },
+        { "id": "after", "kind": "tool_call", "tool": "echo", "args": { "value": "after" } }
+    ])));
+
+    let dir = std::env::temp_dir().join(format!(
+        "rawmate-wf-agent-deny-{}-{}",
+        std::process::id(),
+        uuid_counter()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(JsonFileStore::new(&dir).expect("file store"));
+    let engine = WorkflowEngine::builder()
+        .store(store.clone())
+        .agent_runner(runner)
+        .approvals(gate.clone())
+        .build()
+        .expect("engine builds");
+
+    let outcome = engine
+        .run_manifest(&wf, json!({}))
+        .await
+        .expect("run returns outcome");
+    assert!(!outcome.success());
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert_eq!(outcome.failed_step.as_deref(), Some("think"));
+    assert_eq!(
+        outcome.error_class,
+        Some(rawmate_workflow::ErrorClass::ApprovalDenied)
+    );
+    assert!(outcome.outputs.is_empty(), "outputs: {:?}", outcome.outputs);
+    assert_eq!(gate.calls(), 1, "denials are not retried");
+    assert_eq!(agent_calls.load(Ordering::SeqCst), 0, "agent must not run");
+
+    let stored = store
+        .load(&outcome.run_id)
+        .await
+        .expect("load")
+        .expect("run exists");
+    let record = stored.steps["think"]
+        .values()
+        .max_by_key(|record| record.attempt)
+        .expect("attempt recorded");
+    assert_eq!(record.status, StepStatus::Denied);
+    assert_eq!(record.attempt, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agent_run_approval_can_be_cancelled_while_pending() {
+    let gate = PendingApproval::new();
+    let runner = Arc::new(FnAgent {
+        f: Arc::new(|_request: AgentRunRequest| {
+            Ok(AgentRunResult {
+                output: json!({ "answer": "must not run" }),
+                structured: None,
+            })
+        }),
+    });
+    let wf = manifest(steps_json(json!([
+        {
+            "id": "think",
+            "kind": "agent_run",
+            "agent": "greeter",
+            "input": { "message": "hi" },
+            "requires_approval": { "action": "agent.run", "detail_template": "Run agent" }
+        }
+    ])));
+
+    let store = Arc::new(MemoryStore::new());
+    let engine = WorkflowEngine::builder()
+        .store(store.clone())
+        .agent_runner(runner)
+        .approvals(gate.clone())
+        .build()
+        .expect("engine builds");
+    let run_id = engine.start(&wf, json!({})).await.expect("start");
+
+    let (outcome, cancelled) = tokio::join!(
+        async { engine.run(&run_id).await.expect("run returns outcome") },
+        async {
+            while gate.calls() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let stored = store
+                .load(&run_id)
+                .await
+                .expect("load")
+                .expect("run exists");
+            assert_eq!(
+                stored.run.status,
+                RunStatus::WaitingApproval,
+                "pending approval must be durably visible"
+            );
+            engine.cancel(&run_id).await
+        }
+    );
+
+    assert!(cancelled.expect("cancel request"), "run must be active");
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(
+        outcome.error_class,
+        Some(rawmate_workflow::ErrorClass::Cancelled)
+    );
+    assert_eq!(gate.calls(), 1);
+
+    // Cancellation during approval is recorded as a deterministic step failure.
+    let stored = store
+        .load(&run_id)
+        .await
+        .expect("load")
+        .expect("run exists");
+    let record = stored.steps["think"]
+        .values()
+        .max_by_key(|record| record.attempt)
+        .expect("attempt recorded");
+    assert_eq!(record.status, StepStatus::Failed);
+    assert_eq!(record.attempt, 1);
+    assert!(record
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("cancelled while waiting for approval"));
+}
+
+#[tokio::test]
+async fn agent_run_approval_cancel_from_other_engine_is_not_overwritten() {
+    let gate = PendingApproval::new();
+    let agent_calls = Arc::new(AtomicUsize::new(0));
+    let agent_calls_in_runner = Arc::clone(&agent_calls);
+    let runner = Arc::new(FnAgent {
+        f: Arc::new(move |_request: AgentRunRequest| {
+            agent_calls_in_runner.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                output: json!({ "answer": "must not run" }),
+                structured: None,
+            })
+        }),
+    });
+    let wf = manifest(steps_json(json!([
+        {
+            "id": "think",
+            "kind": "agent_run",
+            "agent": "greeter",
+            "input": { "message": "hi" },
+            "requires_approval": { "action": "agent.run", "detail_template": "Run agent" }
+        },
+        { "id": "after", "kind": "tool_call", "tool": "echo", "args": { "value": "after" } }
+    ])));
+
+    // Two engines over the same on-disk store simulate two processes: the
+    // second engine has no in-memory token for the first one's active run.
+    let dir = std::env::temp_dir().join(format!(
+        "rawmate-wf-agent-remote-cancel-{}-{}",
+        std::process::id(),
+        uuid_counter()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_a = Arc::new(JsonFileStore::new(&dir).expect("file store"));
+    let store_b = Arc::new(JsonFileStore::new(&dir).expect("file store"));
+    let engine_a = WorkflowEngine::builder()
+        .store(store_a.clone())
+        .agent_runner(runner)
+        .approvals(gate.clone())
+        .build()
+        .expect("engine builds");
+    let engine_b = WorkflowEngine::builder()
+        .store(store_b.clone())
+        .build()
+        .expect("engine builds");
+    let run_id = engine_a.start(&wf, json!({})).await.expect("start");
+
+    let (outcome, cancelled) = tokio::join!(
+        async { engine_a.run(&run_id).await.expect("run returns outcome") },
+        async {
+            while gate.calls() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let stored = store_a
+                .load(&run_id)
+                .await
+                .expect("load")
+                .expect("run exists");
+            assert_eq!(
+                stored.run.status,
+                RunStatus::WaitingApproval,
+                "remote cancel must see a durable approval gate"
+            );
+            engine_b.cancel(&run_id).await
+        }
+    );
+
+    assert!(cancelled.expect("cancel request"), "run must be active");
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(
+        outcome.error_class,
+        Some(rawmate_workflow::ErrorClass::Cancelled)
+    );
+    assert_eq!(gate.calls(), 1);
+    assert_eq!(agent_calls.load(Ordering::SeqCst), 0, "agent must not run");
+
+    // The running engine's later writes must not replace the durable cancel.
+    let stored = store_b
+        .load(&run_id)
+        .await
+        .expect("load")
+        .expect("run exists");
+    assert_eq!(stored.run.status, RunStatus::Cancelled);
+    let record = stored.steps["think"]
+        .values()
+        .max_by_key(|record| record.attempt)
+        .expect("attempt recorded");
+    assert_eq!(record.status, StepStatus::Failed);
+    assert_eq!(record.attempt, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agent_run_approval_timeout_no_input_fails_without_running_agent() {
+    let gate = PendingApproval::new();
+    let agent_calls = Arc::new(AtomicUsize::new(0));
+    let agent_calls_in_runner = Arc::clone(&agent_calls);
+    let runner = Arc::new(FnAgent {
+        f: Arc::new(move |_request: AgentRunRequest| {
+            agent_calls_in_runner.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                output: json!({ "answer": "must not run" }),
+                structured: None,
+            })
+        }),
+    });
+    let wf = manifest(json!({
+        "schema_version": "0.1.0",
+        "id": "test/agent-approval-timeout",
+        "inputs": { "name": { "type": "string" } },
+        "steps": [{
+            "id": "think",
+            "kind": "agent_run",
+            "agent": "greeter",
+            "input": { "message": "{{inputs.name}}" },
+            "timeout_secs": 1,
+            "requires_approval": {
+                "action": "agent.run",
+                "detail_template": "Run agent for {{inputs.name}}"
+            }
+        }]
+    }));
+
+    let store = Arc::new(MemoryStore::new());
+    let engine = WorkflowEngine::builder()
+        .store(store.clone())
+        .agent_runner(runner)
+        .approvals(gate.clone())
+        .config(EngineConfig {
+            default_step_timeout_secs: 1,
+            ..EngineConfig::default()
+        })
+        .build()
+        .expect("engine builds");
+
+    let outcome = engine
+        .run_manifest(&wf, json!({ "name": "Ada" }))
+        .await
+        .expect("run returns outcome");
+
+    assert!(!outcome.success());
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert_eq!(outcome.failed_step.as_deref(), Some("think"));
+    assert_eq!(
+        outcome.error_class,
+        Some(rawmate_workflow::ErrorClass::Timeout)
+    );
+    assert!(outcome
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("timed out waiting for approval"));
+    assert_eq!(gate.calls(), 1, "approval was requested once");
+    assert_eq!(
+        agent_calls.load(Ordering::SeqCst),
+        0,
+        "agent must not run when approval times out"
+    );
+    assert!(
+        !outcome.outputs.contains_key("think"),
+        "no fabricated output: {:?}",
+        outcome.outputs
+    );
+
+    let stored = store
+        .load(&outcome.run_id)
+        .await
+        .expect("load")
+        .expect("run exists");
+    let record = stored.steps["think"]
+        .values()
+        .max_by_key(|record| record.attempt)
+        .expect("attempt recorded");
+    assert_eq!(record.status, StepStatus::Failed);
+    assert_eq!(record.attempt, 1);
+    assert!(record
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("timed out waiting for approval"));
 }
 
 #[tokio::test]
