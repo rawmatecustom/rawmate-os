@@ -41,6 +41,28 @@ Offline by default: runs, events, and history persist to local SQLite
 (`~/.rawmate/rawmate.db`). Point `network.api_base_url` + `RAWMATE_TOKEN` at
 the official RawMate API to sync events and unlock directory/enrichment tools.
 
+## Easy download/install (no Rust required)
+
+Buyers can use a prebuilt portable package instead of building from source:
+
+1. Download `RawMate-OS-0.1.0-windows-x64.zip` (or the matching macOS/Linux
+   build) and extract it.
+2. Windows: run `install.ps1` in the folder (or
+   `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
+   macOS/Linux: run `./install.sh`.
+3. The installer verifies checksums, runs the offline smoke test in a clean
+   temporary HOME, and prints the next command.
+
+The package includes the prebuilt binary, a mock-provider `rawmate.toml`, the
+30,418-company snapshot, a mock agent, and a workflow smoke. No Rust, API key,
+or network is needed. The installer runs the packaged directory + workflow
+smoke; this build has no separate `rawmate demo` command (demo mode is a
+separate feature). See `packaging/README-PACKAGING.md` and the package's
+`START-HERE.txt`.
+
+The Windows and Linux x64 packages are built/tested in this workspace; the
+macOS installer is provided, but no macOS binary was built here.
+
 ## Directory tools (local snapshot)
 
 `directory_search` and `company_profile` run fully offline against a local

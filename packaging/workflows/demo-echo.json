@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1.0",
+  "id": "demo/handoff-echo",
+  "inputs": {
+    "message": {
+      "type": "string"
+    }
+  },
+  "steps": [
+    {
+      "id": "echo",
+      "kind": "tool_call",
+      "tool": "echo",
+      "args": {
+        "text": "{{inputs.message}}"
+      }
+    },
+    {
+      "id": "confirm",
+      "kind": "tool_call",
+      "tool": "echo",
+      "args": {
+        "text": "confirmed"
+      }
+    }
+  ],
+  "on_failure": "fail"
+}
