@@ -414,3 +414,123 @@ wired to the reference server only.
   mocks with approval/redaction/suppression gates and explicit non-claims.
 - Added SDK manifest-validation tests for both; no core semantics or existing
   assertions changed.
+
+### Item 26 — workflow approvals and cross-process cancellation (complete)
+
+Commits `355f69b` (harden), merged by `8ba7501`; `4bb395d` adds the order-write
+gate test.
+
+- `CliApprovalGate` now has a single stdin owner (one reader task, per-request
+  oneshot replies) so concurrent approvals cannot race for a line; EOF, read
+  errors, timeouts, and anything other than `y`/`yes` deny (fail-closed).
+- `RAWMATE_APPROVAL_TIMEOUT_SECS` bounds the wait (default 30s; `0`/invalid
+  fall back to 30s), checked by a runtime unit test.
+- Approval waits persist `waiting_approval` (status, current step) before
+  prompting and emit `approval_requested`/`approval_decision` events; a second
+  engine watching the same store cancels within ~50ms. A durable cancel wins
+  over late in-process writes (`persist`/`finish_run` refuse to overwrite it),
+  and the interrupted approval is recorded as a failed attempt.
+- Runtime cancellation is matched by `AgentError::Cancelled` downcast, not the
+  display string, so wording changes cannot turn a cancel into a failure.
+- Tests: engine approval allow/deny/timeout/no-input/cancel-while-pending/
+  cancel-from-other-engine/order-write gate; CLI e2e allow/deny/no-input/EOF/
+  `--yes` deny-all.
+- **Added this pass:** `workflow_cancel_from_other_process_while_approval_pending`
+  in `crates/rawmate-cli/tests/workflow_matching.rs` starts a real `workflow run`
+  in one process, waits for the durable `waiting_approval` state, cancels it from
+  a second `workflow cancel` process, and asserts the first process exits with
+  `status: cancelled`, the agent and later steps never run, and the stored run
+  stays `cancelled` (step `think` failed with a cancelled error). Passes 3/3 in
+  ~0.2s.
+
+### Item 27 — bounded snapshot download and hard approval gates (complete)
+
+Commit `8de1a28`, merged by `8ba7501`.
+
+- `DirectoryIndex::download_snapshot` enforces `--max-bytes` (default 512 MiB)
+  while streaming, fetches/verifies `<url>.sha256` unless `--no-sidecar`, writes
+  a temp file, fsyncs, checks SHA-256, and atomically renames into place.
+  Oversize, HTTP error, and checksum mismatch remove the temp file and never
+  create the destination.
+- `rawmate directory-download` and `rawmate directory-delete` route overwrite and
+  delete through the approval gate (`directory.snapshot.overwrite`,
+  `directory.snapshot.delete`); `--yes` uses `DenyAllApprovals`, so non-interactive
+  runs fail closed instead of approving.
+- Tests: directory unit tests for atomic write + checksum, oversize (no dest,
+  no temp), checksum mismatch (no dest), and 404 (no dest); CLI unit tests that
+  `--yes` denies delete and overwrite and leaves the original file intact; the
+  live-directory harness covers the sidecar and 404/500/429/oversize paths.
+- Docs: README snapshot-download section, `docs/SECURITY_AND_PRIVACY.md`,
+  `AGENTS-worklog.md`.
+
+### Item 28 — deterministic offline demo buy (complete)
+
+Commit `b9d7980` (merged by `9f1d1e4`).
+
+- New `rawmate demo buy`: discover suppliers from the local snapshot, shortlist
+  verified suppliers, quote, award behind the existing approval gate, create an
+  order, deliver, and process one return/refund. Fixed clock, UUIDv5 IDs, and
+  integer-cent pricing make repeated runs byte-identical; no LLM, `http_get`,
+  sync, or paid API. Exit `0` completed, `2` approval denied/aborted, `1` tool/
+  IO/config error.
+- Tests: 6 unit + 6 integration, including fixture approve/deny/no-input, award
+  rule (lowest verified quote), totals/refund reconciliation, exit codes, and a
+  real 30,418-company snapshot smoke (skips when the gitignored snapshot is
+  absent); `repeat_runs_are_deterministic` compares full JSON.
+- Docs: `docs/DEMO_BUY.md`, README section, packaging buyer flow.
+
+### Item 29 — easy installer packaging (complete)
+
+Commits `2d2291e`, `9f1d1e4`, `28c45c8`, `19bed45`, `0512878`, `b08ba06`,
+`b68306e`.
+
+- `packaging/install.ps1`/`install.sh` verify `SHA256SUMS.txt`, install to
+  `-Destination/--destination` or in place, run `init`/`install`/`doctor`/
+  directory search/mock agent/workflow in a clean temp HOME, and exit `0`
+  success, `1` validation failure, `2` wrong-platform package.
+- `packaging/package.ps1`/`package.sh` stage the prebuilt binary + bundled
+  snapshot/agent/workflow and zip with a top-level folder; `package.sh` was fixed
+  for MSYS (`cygpath -w` before Python zip creation).
+- Windows zip rebuilt from merged `main`: 10,958,982 bytes,
+  SHA-256 `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`
+  (matches `dist/SHA256SUMS.txt`), 11 files. Packaged `rawmate.exe demo buy`
+  verified directly: approve exit 0 with order/delivery/refund, deny exit 2 with
+  no order/delivery/refund, and two approve runs produce identical JSON.
+- `packaging/TEST-RESULTS.md` records the Windows/Linux installer runs, clean
+  `HOME`/`PATH` without cargo/rustc, tamper detection, platform mismatch exit
+  2, and the rebuilt package section. macOS was syntax-checked only (no macOS
+  machine); no code signing, publishing, push, or migration application.
+
+### Item 30 — verification pass and test-isolation fix (complete)
+
+Ran at HEAD `b68306e` (plus the new test below) on the shared worktree:
+
+```sh
+cargo fmt --all -- --check                 # clean
+cargo clippy --workspace --all-targets -- -D warnings   # clean
+cargo test --workspace                     # 195 passed, 0 failed
+cargo build --release -p rawmate-cli        # clean
+```
+
+(192 at the first full run; the other worker's three event-timestamp tests
+landed mid-pass and are included in the final 195.)
+
+- Fixed a real test-isolation bug in `cli_e2e.rs`: the e2e config used a
+  relative `db_path`, which resolved to the developer's
+  `~/.rawmate/rawmate.db` (288 events, including 19 unsynced demo events), so
+  the first sync reported `Synced 19 events` and the test failed. It now uses
+  an absolute temp DB path and sets `HOME`/`USERPROFILE` to the temp dir for
+  token/emit/sync. `cli_e2e` passes 2/2 three consecutive runs, including with
+  the real DB still populated.
+- Added the cross-process cancellation e2e in Item 26 (two real processes);
+  passes 3/3.
+- Note: the shared worktree also carries unstaged event-timestamp edits
+  (`crates/rawmate-memory/src/lib.rs`, `crates/rawmate-runtime/src/lib.rs`,
+  `crates/rawmate-runtime/tests/sync_contract.rs`, `Cargo.lock`) from another
+  worker. They are not mine, are uncommitted, and were green in the final run;
+  re-run the gates if they change again.
+
+Remaining gaps: the Linux zip in `dist/archive/` is the earlier pre-demo build
+and no current Linux zip exists (the musl target is installed but there is no
+musl linker, so it cannot be rebuilt here); macOS was not executed; no signing,
+publishing, or push was performed; live-provider e2e remains unmet.

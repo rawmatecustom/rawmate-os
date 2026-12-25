@@ -32,7 +32,11 @@ async fn emit_then_sync_delivers_and_dedupes() {
     std::fs::write(
         &config,
         format!(
-            "[model]\ndefault_provider = \"mock\"\ndefault_model = \"mock\"\n[runtime]\ndb_path = \"rawmate.db\"\n[network]\napi_base_url = \"http://{addr}\"\ntoken_env = \"RAWMATE_TOKEN\"\nadmin_token_env = \"RAWMATE_ADMIN_TOKEN\"\n"
+            "[model]\ndefault_provider = \"mock\"\ndefault_model = \"mock\"\n[runtime]\ndb_path = '{}'\n[network]\napi_base_url = \"http://{addr}\"\ntoken_env = \"RAWMATE_TOKEN\"\nadmin_token_env = \"RAWMATE_ADMIN_TOKEN\"\n",
+            // Absolute path: a relative db_path would resolve against the process
+            // data dir (~/.rawmate) and pick up a developer's real queue, making
+            // this test depend on outside state.
+            dir.join("rawmate.db").display()
         ),
     )
     .unwrap();
@@ -44,6 +48,8 @@ async fn emit_then_sync_delivers_and_dedupes() {
         .arg(&config)
         .args(["token", "--scopes", "events:write"])
         .env("RAWMATE_ADMIN_TOKEN", "admin-test")
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
         .output()
         .unwrap();
     assert!(
@@ -74,6 +80,8 @@ async fn emit_then_sync_delivers_and_dedupes() {
             "--payload",
             "{\"name\":\"E2E\"}",
         ])
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
         .output()
         .unwrap();
     assert!(
@@ -88,6 +96,8 @@ async fn emit_then_sync_delivers_and_dedupes() {
         .arg(&config)
         .arg("sync")
         .env("RAWMATE_TOKEN", token)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
         .output()
         .unwrap();
     let out1 = String::from_utf8_lossy(&sync1.stdout);
@@ -103,6 +113,8 @@ async fn emit_then_sync_delivers_and_dedupes() {
         .arg(&config)
         .arg("sync")
         .env("RAWMATE_TOKEN", token)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
         .output()
         .unwrap();
     let out2 = String::from_utf8_lossy(&sync2.stdout);

@@ -1,21 +1,25 @@
 # Packaging installer test results
 
-Date: 2026-12-21 (UTC)
-Binary/source base: `4bb395d` (`rawmate 0.1.0`)
+Date: 2026-12-21 (UTC); packaged-binary re-check 2026-12-25
+Binary/source base: `4bb395d` for the original installer matrix; the current
+Windows package is the `b08ba06` rebuild (see below).
 Packages:
 
-- `dist/RawMate-OS-0.1.0-windows-x64.zip`
-  SHA-256 `25168bed9d23b9d10be2270678b6551aa0f6412de2e079dcd2358479a33a108c`
-  (10,591,024 bytes)
-- `dist/RawMate-OS-0.1.0-linux-x64.zip`
-  SHA-256 `e430d554eef162d4df2ec881183a09e832864846e9f3bb830e4d8038476a2698`
-  (11,485,931 bytes)
+- `dist/RawMate-OS-0.1.0-windows-x64.zip` (current, `b08ba06`, includes
+  `rawmate demo buy`): 10,958,982 bytes,
+  SHA-256 `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`.
+  (The earlier `4bb395d` build was 10,591,024 bytes,
+  SHA-256 `25168bed9d23b9d10be2270678b6551aa0f6412de2e079dcd2358479a33a108c`.)
+- `dist/archive/RawMate-OS-0.1.0-linux-x64.zip` (the only Linux zip; pre-demo
+  build, not current): 11,485,931 bytes,
+  SHA-256 `e430d554eef162d4df2ec881183a09e832864846e9f3bb830e4d8038476a2698`.
 
 The Linux binary was built from a clean `main` checkout with
 `cargo build --release --locked -p rawmate-cli` (glibc, x86-64). The Windows
 binary is the release `target/release/rawmate.exe` from the same base commit.
 Both packages contain 11 files; each installer verifies the other 10 files
-listed in `SHA256SUMS.txt`.
+listed in `SHA256SUMS.txt`. The archived Linux zip is kept for comparison and
+is not the package to publish.
 
 ## Environment
 
@@ -151,11 +155,16 @@ keep the temp folder for diagnosis and print its path.
 
 ## Demo status and limitations
 
-- The Windows package was rebuilt from merged `main` at `19bed45` and includes
-  `rawmate demo buy` (mock purchase, approval gate, delivery, refund).
-- The Linux zip currently in `dist/` is the earlier pre-demo build. A Linux
-  toolchain/cross-linker is still needed to rebuild it with the demo binary;
-  macOS has no built binary or installer execution.
+- The Windows package was rebuilt from merged `main` at `19bed45` and again at
+  `b08ba06`, and includes `rawmate demo buy` (mock purchase, approval gate,
+  delivery, refund). The current `dist/RawMate-OS-0.1.0-windows-x64.zip` is the
+  `b08ba06` build (10,958,982 bytes,
+  SHA-256 `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`).
+- The only Linux zip is `dist/archive/RawMate-OS-0.1.0-linux-x64.zip`, the
+  earlier pre-demo build; there is no current Linux zip in `dist/`. A Linux
+  toolchain/cross-linker is still needed to rebuild it with the demo binary
+  (the `x86_64-unknown-linux-musl` target is installed but no musl linker is
+  present); macOS has no built binary or installer execution.
 - The Linux binary is dynamically linked against glibc (Ubuntu 26.04), not
   static/musl; very old or musl-based distros may not run it.
 - No code signing or notarization is included. SmartScreen/Gatekeeper may warn;
@@ -183,3 +192,26 @@ keep the temp folder for diagnosis and print its path.
 - `rawmate.exe doctor --config rawmate.toml`: directory OK (30,418 companies).
 - The installer still runs the directory/workflow smoke; the demo is a separate
   documented command.
+
+## Packaged binary re-verified (2026-12-25)
+
+Extracted the current `dist/RawMate-OS-0.1.0-windows-x64.zip` (SHA-256
+`2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`,
+10,958,982 bytes) to a clean folder and ran the packaged `rawmate.exe` with a
+temporary HOME, outside the source tree, with no Rust or network:
+
+- `demo buy --config rawmate.toml --json` (approve): exit 0, `status: completed`,
+  order/delivery/refund all present, award `$20200.00`, empty stderr.
+- `demo buy ... --decision deny --json`: exit 2, `status: approval_denied`,
+  order/delivery/refund all null, empty stderr.
+- Two approve runs: byte-identical stdout (determinism).
+- Package contains 11 files: `rawmate.exe`, `rawmate.toml`,
+  `data/directory-snapshot.json.gz` (30,418 companies), `agents/mock-echo/`,
+  `workflows/demo-echo.json`, both installers, `START-HERE.txt`,
+  `PACKAGE-INFO.txt`, `SHA256SUMS.txt`.
+- The zip hash matches `dist/SHA256SUMS.txt`; the internal file checksums were
+  verified by the installer runs recorded above (`sha256sum -c` all OK).
+
+This confirms the shipped Windows binary includes the demo buy flow and that the
+deny path stops before an order; it does not re-run the installer smoke (the
+package contents/hashes are unchanged since that run).

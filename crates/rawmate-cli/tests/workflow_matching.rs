@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -487,6 +488,126 @@ fn workflow_agent_run_approval_no_input_denies_without_running_agent() {
     assert_eq!(status["steps"]["think"]["status"], "denied");
     assert_eq!(status["steps"]["think"]["attempt"], 1);
     assert_eq!(status["steps"]["echo"], Value::Null);
+}
+
+/// Cross-process cancellation: a second CLI process cancels a run that is
+/// blocked on an approval in the first process. The first process must stop,
+/// the durable state must stay `cancelled`, and the agent must not run.
+#[test]
+fn workflow_cancel_from_other_process_while_approval_pending() {
+    let fx = Fixture::new_mock("agent-approval-remote-cancel");
+    fx.json_file(
+        "agents/worker.json",
+        &serde_json::from_str::<Value>(AGENT_WORKER).unwrap(),
+    );
+    let manifest = fx.file("workflow.json", AGENT_APPROVAL_MANIFEST);
+    let store = fx.store("store");
+    let agents = fx.dir.join("agents");
+
+    // Keep stdin open: the approval must stay pending instead of EOF-denying.
+    let child = Command::new(env!("CARGO_BIN_EXE_rawmate"))
+        .arg("--config")
+        .arg(fx.dir.join("rawmate.toml"))
+        .args([
+            "workflow",
+            "run",
+            manifest.to_str().unwrap(),
+            "--input",
+            "message=hello",
+            "--agents-dir",
+            agents.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn workflow run");
+
+    let run_id = wait_for_waiting_approval(&store, Duration::from_secs(20));
+
+    let cancel = fx.run(&[
+        "workflow",
+        "cancel",
+        &run_id,
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert!(
+        cancel.status.success(),
+        "cancel failed: {}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    let cancel_json: Value = serde_json::from_slice(&cancel.stdout).expect("cancel stdout is JSON");
+    assert_eq!(cancel_json["cancelled"], true, "{cancel_json}");
+    assert_eq!(cancel_json["status"], "cancelled", "{cancel_json}");
+
+    let output = child.wait_with_output().expect("workflow run exits");
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("run stdout is JSON");
+    assert_eq!(summary["status"], "cancelled", "{summary}");
+    assert!(
+        summary["outputs"].get("think").is_none(),
+        "agent must not run after a remote cancel: {summary}"
+    );
+    assert!(
+        summary["outputs"].get("echo").is_none(),
+        "later steps must not run after a remote cancel: {summary}"
+    );
+
+    let status = fx.json(&fx.run(&[
+        "workflow",
+        "status",
+        &run_id,
+        "--store",
+        store.to_str().unwrap(),
+    ]));
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["error_class"], "cancelled");
+    assert_eq!(status["steps"]["think"]["status"], "failed");
+    assert!(
+        status["steps"]["think"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "unexpected approval error: {}",
+        status["steps"]["think"]["error"]
+    );
+    assert_eq!(status["steps"]["echo"], Value::Null);
+}
+
+/// Poll the JSON workflow store from another process until a run is durable in
+/// `waiting_approval`; return its run id (the store file name).
+fn wait_for_waiting_approval(store: &PathBuf, timeout: Duration) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(entries) = std::fs::read_dir(store) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                if value["run"]["status"] == "waiting_approval" {
+                    return path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .expect("run id")
+                        .to_string();
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for a waiting_approval run in {store:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

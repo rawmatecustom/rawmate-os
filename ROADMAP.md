@@ -14,13 +14,13 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
 | **2 — Auth & network identity** | Installation identity, scoped `rmt_` tokens, reference ingest server (`rawmate server`/`token`), sync stamping | 🟡 Partial — reference server has `/api/v1/me`, heartbeat stub, rate limiting, and a persistence seam; production install/revoke endpoints and migrations pending |
 | **3 — Canonical data & events** | Event envelope v0, local queue, `POST /api/v1/events` client contract, `network_events` ingestion server-side | 🟡 Partial — client + validator + migration built; events are redacted at persistence boundaries and run lifecycle events are emitted; server migration unapplied |
 | **4 — Enrichment revenue engine** | Provider-independent enrichment gateway over the existing treg pipeline, agent-facing enrich API, margin ledger | 🟡 Design + mock prototype (not wired; not production-ready) |
-| **5 — Local agent runtime** | Manifest loader/validator, tool loop, tool + `events_emitted` allowlists, run timeout, approval gates, run persistence | 🟡 Core done; workflow engine v1 + CLI commands implemented (validate/run/status/resume/cancel); `agent_run` executes through the runtime with a mock provider for deterministic tests (missing agent/provider fail with a clear class, never a fake output); approvals are interactive (`--yes` denies all); the JSON store is redacted/0600; snapshot download/hard approval gates pending |
+| **5 — Local agent runtime** | Manifest loader/validator, tool loop, tool + `events_emitted` allowlists, run timeout, approval gates, run persistence | 🟡 Core done; workflow engine v1 + CLI commands implemented (validate/run/status/resume/cancel); `agent_run` executes through the runtime with a mock provider for deterministic tests (missing agent/provider fail with a clear class, never a fake output); interactive approvals have a 30s fail-closed timeout, persist `waiting_approval`, and are cancellable from another process (`workflow cancel`); `--yes` denies all; the JSON store is redacted/0600; snapshot download is size-capped/checksummed/atomic with hard overwrite/delete approval gates; the offline `demo buy` mock exercises directory→approval→order→delivery→refund without a provider |
 | **6 — First buyer & supplier agents** | Agent manifests + directory tools (`directory_search`, `company_profile` over local snapshot) | 🟡 Manifests done (five original agents); live-directory acceptance harness added (55 tool/download checks plus a 30-check runtime script); production/live-provider e2e not met |
 | **7 — Matching & intelligence** | `rawmate-matching` crate: deterministic filters + explainable matches | 🟡 Implemented and wired into `rawmate-directory` (rank/rank_page/rank_semantic, 9 new tests); CLI `matching rank` implemented with paging/exclusions/JSON output |
 | **8 — Commercial workflows** | Agent-native requirements/RFQ/quotation/negotiation tables; humans approve, agents draft | 🟡 Design + mock example (prompt-level, not implemented) |
 | **9 — Order & fulfilment** | POs, samples, production/shipment tracking, supplier performance | 🟡 Design + mock example (prompt-level, not implemented) |
 | **10 — Shared intelligence network** | Permissioned aggregation: demand patterns, response times, price bands | 🟡 Design + mock example (prompt-level, not implemented) |
-| **11 — Community ecosystem** | Public agent registry, SDK polish, examples, compatibility tests | 🟡 SDK compat/registry/examples added (14 SDK tests before Phase 8/10 manifest tests); public marketplace not started |
+| **11 — Community ecosystem** | Public agent registry, SDK polish, examples, compatibility tests | 🟡 SDK compat/registry/examples added (16 SDK tests: 9 compatibility incl. Phase 8/10 manifest validation, 3 onboarding, 4 doctests); public marketplace not started |
 
 ## Fleet integration (2026-12-18)
 
@@ -34,17 +34,46 @@ Status legend: ✅ done · 🟡 partial · ❌ not started · ⛔ blocked
   matching/directory facade (`0d53265`; 9 rank tests plus facade tests).
 - CLI workflow/matching commands are committed (`880d027`; 136 tests), and
   workflow runs are redacted with 0700/0600 permissions on disk (`9f98878`).
-- Remaining: an `agent_run` runner, interactive workflow approvals, production
-  push/migration application, and live-provider/directory e2e.
+- Remaining: production push/migration application, the current Linux package
+  rebuild, and live-provider/directory e2e.
+
+## Workflow hardening, offline demo, and packaging (2026-12-21)
+
+- Commits `355f69b`/`8de1a28`/`4bb395d`: single-owner stdin approvals with a
+  30s fail-closed timeout, persisted `waiting_approval`, cross-process
+  cancellation that wins over late writes, cancellation matched by error
+  variant, bounded snapshot download (size cap + SHA-256 sidecar +
+  temp/fsync/atomic rename), and hard `directory.snapshot.overwrite`/`delete`
+  gates that `--yes` denies.
+- `b9d7980`/`9f1d1e4`: deterministic offline `demo buy` mock (discover → quote
+  → approve award → order → delivery → return/refund), exit 0/2, byte-identical
+  repeats, 6 unit + 6 integration tests.
+- `2d2291e`/`28c45c8`/`19bed45`/`0512878`/`b08ba06`/`b68306e`: easy
+  installer/package scripts, START-HERE, checksums, MSYS zip fix, and a rebuilt
+  Windows package containing the demo.
+- Gates at `b68306e` plus the new cross-process CLI cancellation e2e: fmt
+  clean, clippy `-D warnings` clean, 195 tests pass (192 before the concurrent
+  event-timestamp tests landed), release CLI build clean.
+- Test fix: `cli_e2e` now uses an absolute temp DB and isolated `HOME`; it
+  previously read the real `~/.rawmate` queue and failed with
+  `Synced 19 events`.
+- Packaging evidence: Windows zip 10,958,982 bytes, SHA-256
+  `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`
+  (matches `dist/SHA256SUMS.txt`); packaged demo approve exit 0, deny exit 2,
+  deterministic; `packaging/TEST-RESULTS.md` records installer runs, tamper
+  rejection, and platform-mismatch exit 2.
+- Limitations: no current Linux zip (`dist/archive/` copy is pre-demo; no musl
+  linker here), macOS not executed, no signing/publish/push; live-provider e2e
+  remains unmet.
 
 ## Critical path (as of latest update)
 
 ```
-agent_run runner + interactive approvals → production pivot branch commits
+production pivot branch commits
 (local, unpushed) → apply Supabase migrations to staging/production after a
 backup and verification → issue events:write token → real event sync →
-Phase 3 completes → Phase 4 enrichment design/mock (implementation next)
-→ live-provider/directory e2e.
+Phase 3 completes → live-provider/directory e2e →
+current Linux package rebuild (needs a Linux toolchain/linker) → signing/publish
 ```
 
 ## Cross-cutting
