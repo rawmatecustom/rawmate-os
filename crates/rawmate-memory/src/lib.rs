@@ -47,6 +47,10 @@ const MIGRATIONS: &[&str] = &[
         license_scope TEXT NOT NULL DEFAULT 'private',
         synced INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
+        occurred_at TEXT,
+        observed_at TEXT,
+        sharing_policy TEXT,
+        consent_reference TEXT,
         UNIQUE(agent_id, idempotency_key)
     );
     CREATE INDEX IF NOT EXISTS idx_events_unsynced ON events(synced) WHERE synced = 0;
@@ -100,6 +104,13 @@ pub struct StoredEvent {
     pub license_scope: String,
     pub synced: bool,
     pub created_at: DateTime<Utc>,
+    /// When the event happened, as declared by the producer. Older rows (and
+    /// any row written before this column existed) fall back to `created_at`.
+    pub occurred_at: DateTime<Utc>,
+    /// When the local runtime observed/emitted the event (audit time).
+    pub observed_at: DateTime<Utc>,
+    pub sharing_policy: Option<String>,
+    pub consent_reference: Option<String>,
 }
 
 /// Point-in-time stats for the local event queue (synced vs pending).
@@ -198,6 +209,13 @@ impl Memory {
         }
         // Additive migration for databases created before agent_version existed.
         ensure_column(&conn, "events", "agent_version", "TEXT")?;
+        // Additive migration for databases created before event times were
+        // queued separately. Older rows have NULL and fall back to created_at
+        // when read.
+        ensure_column(&conn, "events", "occurred_at", "TEXT")?;
+        ensure_column(&conn, "events", "observed_at", "TEXT")?;
+        ensure_column(&conn, "events", "sharing_policy", "TEXT")?;
+        ensure_column(&conn, "events", "consent_reference", "TEXT")?;
         Ok(())
     }
 
@@ -407,8 +425,9 @@ impl Memory {
         let n = conn.execute(
             "INSERT OR IGNORE INTO events
              (event_id, idempotency_key, agent_id, agent_version, event_type, entity_type, entity_id,
-              payload, provenance, visibility, license_scope, synced, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12)",
+              payload, provenance, visibility, license_scope, synced, created_at,
+              occurred_at, observed_at, sharing_policy, consent_reference)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,?15,?16)",
             params![
                 e.event_id,
                 e.idempotency_key,
@@ -422,6 +441,10 @@ impl Memory {
                 vis,
                 lic,
                 now(),
+                e.occurred_at.map(|d| d.to_rfc3339()),
+                e.observed_at.to_rfc3339(),
+                e.sharing_policy.as_deref(),
+                e.consent_reference.as_deref(),
             ],
         )?;
         Ok(n > 0)
@@ -432,11 +455,20 @@ impl Memory {
         let mut stmt = conn.prepare(
             "SELECT event_id, idempotency_key, agent_id, agent_version, event_type,
                     entity_type, entity_id, payload, provenance, visibility, license_scope,
-                    synced, created_at
+                    synced, created_at, occurred_at, observed_at, sharing_policy, consent_reference
              FROM events WHERE synced = 0 ORDER BY created_at LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit as i64], |r| {
+                let created_at = parse_ts(&r.get::<_, String>(12)?).unwrap_or_else(Utc::now);
+                let occurred_at = r
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|s| parse_ts(&s))
+                    .unwrap_or(created_at);
+                let observed_at = r
+                    .get::<_, Option<String>>(14)?
+                    .and_then(|s| parse_ts(&s))
+                    .unwrap_or(created_at);
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -451,6 +483,10 @@ impl Memory {
                     r.get::<_, String>(10)?,
                     r.get::<_, i64>(11)?,
                     r.get::<_, String>(12)?,
+                    occurred_at,
+                    observed_at,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -470,6 +506,10 @@ impl Memory {
                 license_scope: t.10,
                 synced: t.11 != 0,
                 created_at: parse_ts(&t.12).unwrap_or_else(Utc::now),
+                occurred_at: t.13,
+                observed_at: t.14,
+                sharing_policy: t.15,
+                consent_reference: t.16,
             })
             .collect())
     }
@@ -663,6 +703,58 @@ mod tests {
     use super::*;
     use rawmate_agent_protocol::EventEnvelope;
     use serde_json::json;
+
+    #[test]
+    fn legacy_event_rows_gain_time_columns_and_fall_back_to_enqueue_time() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/integration-tests")
+            .join(format!("legacy-{}.sqlite", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (
+                    event_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    provenance TEXT NOT NULL,
+                    visibility TEXT NOT NULL,
+                    license_scope TEXT NOT NULL,
+                    synced INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (event_id, idempotency_key, agent_id, event_type,
+                    entity_type, entity_id, payload, provenance, visibility, license_scope,
+                    synced, created_at)
+                 VALUES ('old-1','old-1','agent','company.discovered','company','example.com',
+                    '{}','{}','private','private',0,'2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening the database runs the additive migration; the old row keeps
+        // NULL times and reads back with the enqueue time as fallback.
+        let memory = Memory::open(&path).unwrap();
+        let stored = memory.unsynced_events(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].occurred_at.to_rfc3339(),
+            "2026-01-01T00:00:00+00:00"
+        );
+        assert_eq!(
+            stored[0].observed_at.to_rfc3339(),
+            "2026-01-01T00:00:00+00:00"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn run_lifecycle() {

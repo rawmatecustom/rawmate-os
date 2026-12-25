@@ -17,4 +17,6 @@ rawmate-agent-protocol.workspace = true
 rawmate-config.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
+rawmate-network.workspace = true
 tokio.workspace = true

@@ -860,21 +860,23 @@ impl AgentRuntime {
             .iter()
             .map(|e| {
                 serde_json::from_value::<EventEnvelope>(serde_json::json!({
-                    "schema_version": rawmate_agent_protocol::EVENT_SCHEMA_VERSION,
-                    "event_id": e.event_id,
-                    "idempotency_key": e.idempotency_key,
-                    "agent_id": e.agent_id,
-                    "agent_version": e.agent_version,
-                    "event_type": e.event_type,
-                    "entity": {"type": e.entity_type, "id": e.entity_id},
-                    "occurred_at": e.created_at,
-                    "observed_at": e.created_at,
-                    "payload": e.payload,
-                    "provenance": e.provenance,
-                    "visibility": e.visibility,
-                    "license_scope": e.license_scope,
-                    "installation_id": installation_id,
-                }))
+                "schema_version": rawmate_agent_protocol::EVENT_SCHEMA_VERSION,
+                "event_id": e.event_id,
+                "idempotency_key": e.idempotency_key,
+                "agent_id": e.agent_id,
+                "agent_version": e.agent_version,
+                "event_type": e.event_type,
+                "entity": {"type": e.entity_type, "id": e.entity_id},
+                                    "occurred_at": e.occurred_at.to_rfc3339(),
+                                    "observed_at": e.observed_at.to_rfc3339(),
+                                    "payload": e.payload,
+                                    "provenance": e.provenance,
+                                    "visibility": e.visibility,
+                                    "license_scope": e.license_scope,
+                                    "sharing_policy": e.sharing_policy,
+                                    "consent_reference": e.consent_reference,
+                                    "installation_id": installation_id,
+                                }))
                 .map_err(|err| anyhow::anyhow!("reconstruct event {}: {err}", e.event_id))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -886,7 +888,9 @@ impl AgentRuntime {
             }
             Err(e) => {
                 warn!(error = %e, "event sync failed; events remain queued");
-                Ok(0)
+                // Surface the failure instead of reporting a successful no-op:
+                // the CLI exits non-zero and the events stay queued.
+                Err(anyhow::anyhow!("event sync failed: {e}"))
             }
         }
     }

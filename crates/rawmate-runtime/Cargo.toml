@@ -23,5 +23,6 @@ rawmate-config.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 rawmate-directory.workspace = true
 rawmate-tools.workspace = true
