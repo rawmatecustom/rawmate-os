@@ -1,12 +1,14 @@
 # PHASE10_INTELLIGENCE.md — Permissioned shared intelligence
 
-**Status: design only. Phase 10 is not started and is not implemented in this
-repository.** This document specifies a target design and a mock example. It
-adds no code, schema, CLI command, event, or runtime behavior, and it does not
-claim production readiness. Any future implementation must reconcile this doc
-with the code it changes, not the reverse. The numbers used below (thresholds,
-epsilon values, sample sizes) are illustrative defaults for discussion, not
-policy and not universal.
+**Status: design + pure-domain implementation.** `intelligence.rs` implements
+the Phase 10 aggregation/suppression domain (29 tests: epsilon/budget,
+idempotency, privacy/conflicts, simulator); production network tables, privacy
+review, and serving paths are not implemented. This document remains the target
+design and mock example. It adds no schema, CLI command, event, or runtime
+behavior, and it does not claim production readiness. Any future implementation
+must reconcile this doc with the code it changes, not the reverse. The numbers
+used below (thresholds, epsilon values, sample sizes) are illustrative defaults
+for discussion, not policy and not universal.
 
 ---
 

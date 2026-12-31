@@ -1,0 +1,73 @@
+{
+  "schema_version": "0.1.0",
+  "id": "e2e/sourcing-chain",
+  "name": "Sourcing chain (e2e)",
+  "description": "Mirrors the buyer-sourcing tool sequence: directory discovery, data-provider catalog search, a paid catalog probe, approval-gated batch company enrichment, and an approval-gated outreach email. Point [data_provider]/[outreach.email] at mock servers (see docs/SOURCING_E2E.md) to run fully offline.",
+  "version": "0.1.0",
+  "inputs": {
+    "query": { "type": "string", "description": "Directory/catalog search query, e.g. 'hotel soap'" },
+    "company_a": { "type": "string", "description": "First company name to enrich" },
+    "domain_a": { "type": "string", "description": "First company domain hint" },
+    "company_b": { "type": "string", "description": "Second company name to enrich" },
+    "domain_b": { "type": "string", "description": "Second company domain hint" },
+    "recipient": { "type": "string", "description": "Outreach email recipient" },
+    "subject": { "type": "string", "description": "Outreach email subject" },
+    "body_marker": { "type": "string", "description": "Marker string embedded in the email body" }
+  },
+  "steps": [
+    {
+      "id": "discover",
+      "kind": "tool_call",
+      "tool": "directory_search",
+      "args": { "query": "{{inputs.query}}", "limit": 5 }
+    },
+    {
+      "id": "catalog",
+      "kind": "tool_call",
+      "tool": "data_catalog_search",
+      "args": { "query": "people search", "limit": 10 }
+    },
+    {
+      "id": "probe",
+      "kind": "tool_call",
+      "tool": "data_call",
+      "args": {
+        "endpoint_id": "treg.web.search",
+        "feature": "catalog_probe",
+        "params": { "q": "{{inputs.query}}" },
+        "max_cost_usd": 0.05
+      }
+    },
+    {
+      "id": "enrich",
+      "kind": "tool_call",
+      "tool": "company_enrich_batch",
+      "args": {
+        "companies": [
+          { "name": "{{inputs.company_a}}", "domain": "{{inputs.domain_a}}" },
+          { "name": "{{inputs.company_b}}", "domain": "{{inputs.domain_b}}" }
+        ],
+        "focus": "sourcing-e2e"
+      },
+      "requires_approval": {
+        "action": "data.enrich_batch",
+        "detail_template": "Enrich {{inputs.company_a}} ({{inputs.domain_a}}) and {{inputs.company_b}} ({{inputs.domain_b}}) via the data provider"
+      }
+    },
+    {
+      "id": "outreach",
+      "kind": "tool_call",
+      "tool": "send_email",
+      "args": {
+        "to": "{{inputs.recipient}}",
+        "subject": "{{inputs.subject}}",
+        "body_text": "Sourcing e2e probe. Marker: {{inputs.body_marker}}"
+      },
+      "requires_approval": {
+        "action": "outreach.send_email",
+        "detail_template": "Send outreach email to {{inputs.recipient}}: {{inputs.subject}}"
+      }
+    }
+  ],
+  "on_failure": "fail"
+}

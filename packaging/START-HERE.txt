@@ -23,11 +23,16 @@ QUICK START — WINDOWS (PowerShell)
        .\rawmate.exe demo buy --config .\rawmate.toml --snapshot .\data\directory-snapshot.json.gz --decision deny --json
    The approve run exits 0; the deny run exits 2 and stops before an order.
 4. Try the demo agent:
-       .awmate.exe run --agent .\agents\mock-echo\agent.json "hello"
+       .
+awmate.exe run --agent .\agents\mock-echo\agent.json "hello"
    Check health:
-       .awmate.exe doctor --config .awmate.toml
+       .
+awmate.exe doctor --config .
+awmate.toml
    Run the packaged workflow:
-       .awmate.exe workflow run --config .awmate.toml .\workflows\demo-echo.json --input message="hello workflow"
+       .
+awmate.exe workflow run --config .
+awmate.toml .\workflows\demo-echo.json --input message="hello workflow"
 
 QUICK START — macOS / LINUX (Terminal)
 -------------------------------------
@@ -93,6 +98,29 @@ TROUBLESHOOTING
 - The installer writes only to a temporary folder during validation and to
   the package folder for the installed config; it does not change system
   settings.
+
+WEB UI & MCP SERVER (optional)
+------------------------------
+Newer builds also include two ways to drive agents without the CLI:
+
+  Web UI (loopback only, works offline with the mock provider):
+      .\rawmate.exe ui
+  Opens a local browser chat — pick an agent, send tasks, approve/deny
+  gated actions. Close with Ctrl+C.
+
+  MCP server (for Claude Desktop and other MCP clients):
+      .\rawmate.exe mcp
+  Serves the tool registry over stdio. To connect Claude Desktop, add to
+  claude_desktop_config.json:
+      { "mcpServers": { "rawmate": { "command": "C:/path/to/rawmate.exe",
+        "args": ["--config", "C:/path/to/rawmate.toml", "mcp"] } } }
+  Paid data-provider tools and send_email are DENIED by default; set
+  [mcp] auto_approve = "paid" (or "all") in rawmate.toml to allow them.
+  See docs/MCP.md for details.
+
+Paid data-provider tools (data_call, company_enrich) need a real
+[data_provider] section plus the token env var — see rawmate.toml.example.
+The bundled config uses the mock provider only.
 
 PACKAGE CONTENTS
 ----------------

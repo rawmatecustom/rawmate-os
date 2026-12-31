@@ -215,3 +215,31 @@ temporary HOME, outside the source tree, with no Rust or network:
 This confirms the shipped Windows binary includes the demo buy flow and that the
 deny path stops before an order; it does not re-run the installer smoke (the
 package contents/hashes are unchanged since that run).
+
+## Package re-verification (2026-12-25, static)
+
+Re-verified both shipped archives without rebuilding or re-running installers:
+
+- Windows `dist/RawMate-OS-0.1.0-windows-x64.zip`: outer SHA-256
+  `2f91e34a26757886eb645eebb23e9e5669b41dcb7a4e0fe7346a110d6171d35a`
+  (matches `dist/SHA256SUMS.txt`), 11 entries, internal `SHA256SUMS.txt`
+  verifies OK for all 10 listed files. `rawmate.exe` is PE32+ x64 and contains
+  `demo buy`, `approval_denied`, and `mock purchase` markers.
+- Linux `dist/archive/RawMate-OS-0.1.0-linux-x64.zip`: outer SHA-256
+  `e430d554eef162d4df2ec881183a09e832864846e9f3bb830e4d8038476a2698`,
+  11 entries, internal checksums OK, `rawmate` is ELF x86-64. Its
+  `PACKAGE-INFO.txt` pins build `4bb395d` (2026-12-21T14:05:57Z), and the
+  binary does **not** contain `demo buy` / `mock purchase` markers: this is
+  the pre-demo build, not the current package.
+- Packaging metadata gap: the Windows `PACKAGE-INFO.txt` says
+  `Build commit: unknown` (built 2026-12-21T14:17:37Z), so the archive does
+  not itself pin the `b08ba06` commit named in the docs. The binary content
+  and hashes are the b08ba06-era build, but provenance is not embedded.
+- Dynamic installer re-runs (`install.ps1` on Windows, `install.sh` in WSL)
+  were not launched from this sandbox: native PowerShell/WSL executions were
+  blocked before starting. The 2026-12-21/25 dynamic results above remain
+  prior evidence; a Windows/WSL interactive run is needed to refresh them.
+- No current Linux archive exists: `target/release/rawmate` in this tree is a
+  Windows PE, the musl target is installed but no musl linker is present, and
+  the only Linux archive is the pre-demo build above. Rebuild/package on Linux
+  before publishing any Linux artifact.

@@ -153,6 +153,12 @@ Acceptance: authenticated agent requests enrichment for a company → gets
 payment link → pays → job completes → agent polls result → usage + margin
 rows correct. Failed job → documented refund path.
 
+**Implemented (domain only):** `crates/rawmate-domain/src/enrichment.rs`
+provides the provider-independent gateway contract, budget/idempotency,
+partial-vs-failed semantics, cost/margin ledger, and redaction boundary with
+12 tests. Production payment wiring, job API, and ledger settlement are not
+started.
+
 ## Phase 5 — Local Rust agent runtime (the core build)
 
 **Objective:** BYOK agents run locally, use tools, emit events, request human
@@ -201,16 +207,32 @@ visibility scoped. This is the spec's Part 13 — the largest single build after
 the runtime. Reuse outreach email infra (`lib/outreach/email.ts`, Resend/SMTP)
 for delivery with approval gates + suppression checks.
 
+**Implemented (domain only):** `crates/rawmate-domain/src/commercial.rs`
+provides quote/RFQ matching, negotiation transitions/approval, award state
+machinery, visibility caps, deterministic simulator, and 41 tests. Tenant
+tables, HTTP routes, email delivery, and production approvals are not started.
+
 ## Phase 9 — Order & fulfilment
 
 POs, samples, production tracking, inspection, shipment tracking, supplier
 performance, reorder. Integrate logistics only when a real carrier need exists
 (env hooks already exist).
 
+**Implemented (domain only):** `crates/rawmate-domain/src/orders.rs` provides
+order/sample/production/shipment/return state machines, allocation and
+reconciliation, supplier metrics, a simulator, and 16 tests. Production app,
+carrier integration, and logistics services are not started.
+
 ## Phase 10 — Shared intelligence network
 
 Aggregated, permissioned insights: demand patterns, supplier response times,
 price bands. Privacy review per event class before any aggregation ships.
+
+**Implemented (domain only):** `crates/rawmate-domain/src/intelligence.rs`
+provides aggregation/suppression, epsilon/budget accounting, idempotency,
+private/consentless handling, conflicts, and an aggregation simulator with
+29 tests. Production network tables, privacy review, and serving paths are not
+started.
 
 ## Phase 11 — Community ecosystem
 

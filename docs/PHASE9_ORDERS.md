@@ -1,10 +1,12 @@
 # PHASE9_ORDERS.md — Order & fulfilment design
 
-**Status: design only.** Phase 9 (order/fulfilment) is not implemented in this
-repository. This document specifies a target design and a mock example; it adds
-no code, schema, CLI command, event, or runtime behavior, and it does not claim
-production readiness. Any future implementation must reconcile this doc with
-the code it changes, not the reverse.
+**Status: design + pure-domain implementation.** `orders.rs` implements the
+order/fulfilment domain logic (16 tests: POs, samples, production, shipments,
+returns, supplier metrics, simulator, reconciliation); production app, carrier
+integration, and logistics services are not implemented. This document remains
+the target design and mock example. It adds no schema, CLI command, event, or
+runtime behavior, and it does not claim production readiness. Any future
+implementation must reconcile this doc with the code it changes, not the reverse.
 
 ---
 

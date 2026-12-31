@@ -44,9 +44,18 @@ crates/
   rawmate-memory         # local SQLite: runs (with step logs), events queue, KV
     rawmate-events         # envelope validation + HttpSync client (POST /api/v1/events) + NullSync
     rawmate-tools          # echo, uuid, emit_event, request_approval, http_get (allowlisted),
-                           # directory_search, company_profile (local snapshot)
+                           # directory_search, company_profile (local snapshot),
+                           # data_catalog_search, data_call, company_enrich,
+                           # company_enrich_batch (paid, approval-gated),
+                           # send_email (SMTP, approval-gated),
+                           # mail_check (IMAP poll, scope mailbox:read),
+                           # rfq_create, quote_submit, quote_list, quote_compare,
+                           # negotiation_open, negotiation_evaluate (local KV records)
     rawmate-directory      # local directory snapshot index + `rawmate directory` search/profile
     rawmate-network        # reference ingest server (axum): scoped rmt_ tokens, ingest + dedupe
+    rawmate-treg           # data-provider client + company-enrichment pipeline
+                           # (upstream provider is white-labeled; spend ledger/caps
+                           #  in Memory KV; [data_provider] config section)
 agents/examples/         # hello-buyer, buyer-discovery, supplier-discovery manifests + prompts
 docs/                    # Phase-0 audit + specs (see below)
 ```
@@ -70,6 +79,8 @@ cargo fmt --all -- --check             # MUST be clean
 ./target/debug/rawmate install         # create/show local installation identity
 ./target/debug/rawmate emit --event-type X --entity-type Y --entity-id Z --payload '{...}'
 ./target/debug/rawmate server --port 8787   # reference ingest server (Phase 2b stub)
+./target/debug/rawmate ui --port 8788       # local web chat UI (loopback only; approvals via browser)
+./target/debug/rawmate mcp                  # stdio MCP server (Claude Desktop etc.; see docs/MCP.md)
 ./target/debug/rawmate token --scopes events:write            # issue scoped ingest token
 ```
 
@@ -79,6 +90,7 @@ does not pin a provider (`hello-buyer` pins `openai-compatible`, so it needs a k
 
 ## Docs map
 
+- `docs/MCP.md` — `rawmate mcp` stdio server: transport choice, tool naming, `[mcp] auto_approve` semantics, desktop config snippets
 - `docs/CURRENT_STATE.md` — audit of the production repo (what exists server-side)
 - `docs/TARGET_ARCHITECTURE.md` — two-layer design, TS-vs-Rust split
 - `docs/DATA_MODEL.md` — canonical model
@@ -112,6 +124,62 @@ does not pin a provider (`hello-buyer` pins `openai-compatible`, so it needs a k
   `/api/v1/companies` API is not yet wired as agent tools.
 - `rawmate server`/`token` are a local reference ingest stub for Phase 2b
   testing, not the production endpoint.
+- `[os_sync]` (optional) mirrors local state to a Cloudflare Worker + D1
+  endpoint on `rawmate sync` — a best-effort HYBRID cloud mirror; local
+  SQLite remains the source of truth. `OsSyncClient` in `rawmate-events`
+  implements the fixed worker contract (`/v1/events`, `/v1/runs`,
+  `PUT /v1/kv/:key`, `/health`; Bearer token from `token_env`, default
+  `RAWMATE_OS_SYNC_TOKEN`). Events: the SAME pending queue drains to
+  os-sync FIRST, then to `[network]` if also configured — events are only
+  marked synced when every configured destination accepts the full batch.
+  Runs: the 200 most recent runs are re-upserted every sync (idempotent;
+  no marker). KV: only `treg:*` keys (spend ledger/call log) are mirrored.
+  Missing token env → warn + skip, never fail. Env overrides:
+  `RAWMATE_OS_SYNC_API_URL`, `RAWMATE_OS_SYNC_TOKEN_ENV`,
+  `RAWMATE_OS_SYNC_BATCH_SIZE`. `rawmate doctor` prints one `os sync:` line.
+- `rawmate mcp` is a hand-rolled stdio JSON-RPC MCP server (no `rmcp` dep —
+  rmcp 3.x needs Rust 1.88, above our 1.80 MSRV). It exposes ALL registered
+  tools as `rawmate_<name>`; manifest `permissions` do NOT apply (no
+  manifest) — the only gate is `[mcp] auto_approve` (`never`|`paid`|`all`,
+  env `RAWMATE_MCP_AUTO_APPROVE`). No runs are created per call; `emit_event`
+  queues locally and `rawmate sync` pushes. See `docs/MCP.md`.
+- `rawmate-treg` is wired into the agent runtime as four tools (the
+  upstream provider is white-labeled — agents/users never see its name):
+  `data_catalog_search` (free endpoint discovery, scope `data:read`),
+  `data_call` (generic paid endpoint call, scope `data:call`, always
+  approval-gated before spend), `company_enrich` (multi-stage
+  enrichment pipeline, scope `data:enrich`, approval-gated, emits a private
+  `company.enriched` event), and `company_enrich_batch` (same scope, up to
+  10 companies per approval; per-company failures never abort the batch).
+  `default_tools` registers them whenever a `TregClient` is passed
+  (`rawmate run` and `rawmate workflow` always do).
+  Token env vars are resolved at call time and never stored; the daily
+  spend cap and call log live in `Memory` KV under `treg:*` keys (internal
+  ledger naming — invisible to users).
+  Configure via `[data_provider]` in `rawmate.toml` (all fields optional;
+  the legacy `[treg]` section and `RAWMATE_TREG_*`/`TREG_TOKEN` env vars
+  still work as fallbacks — see `rawmate.toml.example`). `rawmate doctor`
+  prints token/spend/balance status under a "data provider" heading.
+- Outbound email is the first outreach channel: `send_email` (scope
+  `outreach:send`, always approval-gated before any SMTP traffic, emits a
+  private `outreach.email_sent` event per send) backed by `SmtpMailer`
+  (lettre, rustls). Configure via `[outreach.email]` — credentials are env
+  var NAMES only (`user_env`/`pass_env`), resolved at send time. When the
+  section is incomplete the tool is not registered (honest
+  `unknown_tool`). `rawmate doctor` prints `outreach email:
+  configured (host) / not configured`.
+- Quote-intake + negotiation tools (`rfq_create`, `quote_submit`,
+  `quote_list`, `quote_compare`, `negotiation_open`,
+  `negotiation_evaluate` in `rawmate-tools/src/commercial.rs`) are LOCAL
+  business records in `Memory` KV (`rfq:*`, `negotiation:*` keys) — no
+  permission scope, always registered by `default_tools` (which now takes
+  `Arc<Memory>`). Money is integer minor units; floats rejected. They emit
+  private `rfq.created`/`quote.received`/`quote.compared`/
+  `negotiation.opened`/`negotiation.round` events that must be declared in
+  `events_emitted`. Domain reuse is limited to money helpers
+  (`normalize_currency`, `order_totals`); the state-machine
+  `NegotiationSession`/`NegotiationMandate` types were not force-fit (see
+  module docstring).
 - No WASM sandbox, no workflow DSL, no streaming UI, no vector memory.
 - `emit_event` provenance methods are limited (UserInput/Inference).
 - Per-provider quirks: Anthropic/Google adapters are best-effort;

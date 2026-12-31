@@ -534,3 +534,174 @@ Remaining gaps: the Linux zip in `dist/archive/` is the earlier pre-demo build
 and no current Linux zip exists (the musl target is installed but there is no
 musl linker, so it cannot be rebuilt here); macOS was not executed; no signing,
 publishing, or push was performed; live-provider e2e remains unmet.
+## 2026-12-30 — treg data-provider integration (Phase A)
+
+- New crate `crates/rawmate-treg`: `TregClient` port of the TS `lib/treg/client.ts`
+  (X-Treg-Token/META/Idempotency-Key/Route-Max-Cost headers, cost/call-id
+  response headers, user-safe error taxonomy, per-customer daily spend cap
+  against a local Memory KV ledger `treg:spend:{date}:{customer}` + bounded
+  `treg:calls` log), `catalog_search`/`catalog_get`/`balance_usd`, and the
+  4-stage `enrich_company` pipeline (company enrich → employee-finder → email
+  find → email verify; 48h KV cache; per-job ceiling; require_provider balance
+  floor). 24 tests incl. axum mock-server wire tests.
+- `rawmate-config`: `[treg]` section + `RAWMATE_TREG_*` env overrides.
+- `rawmate-tools`: `treg_catalog_search` (scope `treg:read`), `treg_call`
+  (scope `treg:call`, ALWAYS approval-gated, non-user-safe provider bodies
+  dropped), `company_enrich` (scope `treg:enrich`, single approval covering the
+  pipeline ceiling, emits private `company.enriched` event).
+- `rawmate-runtime`: `required_permissions` maps the three tools to the new
+  scopes (deny-by-default).
+- CLI/workflow: `default_tools` gained a `treg: Option<Arc<TregClient>>` param;
+  `cmd_run` and `tools_for` construct the client (customer = installation id,
+  fallback "local"); `rawmate doctor` prints treg token/spend/balance status.
+- Example agent `agents/examples/company-enricher/`; MANIFEST_SPEC +
+  AUTHORING_AGENTS document the new scopes; ROADMAP phase 4 updated.
+- Verified by subagents: `cargo test --workspace` green, clippy `-D warnings`
+  clean, fmt clean. enrich_company callback widened to `+ Send + Sync`.
+- NOT done: outbound channels (email/WhatsApp/LinkedIn/form), quote
+  collection/negotiation loop, buyer dashboard, margin/billing layer, live
+  provider e2e.
+
+## 2026-12-30 (pm) — Phase B + security hardening
+
+- Phase B: `company_enrich_batch` tool (one approval, per-item budgets clamped
+  by batch/daily/job ceilings), `send_email` SMTP tool (`[outreach.email]`
+  config, env-var creds only, always approval-gated, `outreach.email_sent`
+  event, scope `outreach:send`; absent when unconfigured). lettre 0.11/rustls.
+- New example agents: `buyer-sourcing` (clarify→discover→shortlist→enrich→
+  outreach→quotes→award) and `supplier-prospecting` (ICP→enrich→outbound).
+- Hermes-agent review of the treg integration found 15 issues; all fixed:
+  daily-cap now clamps `X-Treg-Route-Max-Cost` to remaining budget + fails
+  closed on ledger read errors; redirects disabled + https-only base_url
+  (http allowed for localhost tests); upstream 402/429 never user_safe;
+  non-user-safe error bodies stripped; enrichment cache key includes company
+  name; deterministic idempotency keys; batch cumulative budget enforcement;
+  endpoint-id validation; misc dedup/meta/cost-accounting fixes. Regression
+  tests added per finding. All gates green (workspace tests, clippy -D
+  warnings, fmt).
+
+## 2026-12-30 — Sourcing e2e proof (deterministic, fully offline)
+
+- New `crates/rawmate-cli/tests/sourcing_e2e.rs` — two async tests driving the
+  real `default_tools` chain the `buyer-sourcing` agent uses:
+  directory_search → treg_catalog_search → treg_call → company_enrich_batch
+  (2 companies) → send_email, plus a denied-approval negative test.
+- Mock servers only: axum treg API (catalog, `/orgs/{org}/balance`, all
+  `/call/*` pipeline endpoints; records method/path/query/headers-minus-token/
+  body) and a minimal tokio SMTP server (AUTH PLAIN, DATA capture). Config is
+  built programmatically; creds via `RAWMATE_E2E_*` env vars.
+- Asserts: wire headers (`X-Treg-Token`, sanitized `X-Treg-Meta`,
+  `Idempotency-Key`, `X-Treg-Route-Max-Cost`), per-stage pipeline calls,
+  `company.enriched` + `outreach.email_sent` events in `Memory::in_memory()`,
+  `treg:spend:*` ledger = 545000 micro-USD, SMTP DATA contains
+  recipient/subject/marker, RecordingGate saw `treg.call`/`treg.enrich_batch`/
+  `outreach.send_email` with readable detail. Denied gate → `{approved:false}`
+  and ZERO new mock traffic.
+- New `packaging/workflows/sourcing-e2e.json` — same chain as tool_call steps
+  with `{{inputs.*}}` templating + `requires_approval` on spend/send;
+  `rawmate workflow validate` passes clean.
+- New `docs/SOURCING_E2E.md`. No production code changed; no bugs found.
+
+## 2026-12-30 — Quote-intake + negotiation tools (sourcing loop closed locally)
+
+- New `crates/rawmate-tools/src/commercial.rs` (+ `pub mod commercial`):
+  six tools over `Memory` KV — `rfq_create` (`rfq:{id}` → RfqRecord,
+  duplicate rejected unless `update:true`), `quote_submit`
+  (`rfq:{id}:quotes` → Vec<StoredQuote>; line totals via domain
+  `extended_minor`/`order_totals`, single currency enforced, same
+  supplier+quote_ref replaces), `quote_list`, `quote_compare` (ranked:
+  within-budget → landed → lead time; emits `quote.compared`),
+  `negotiation_open` (`negotiation:{id}` → NegotiationSessionState, anchor =
+  matched quote total else mandate ceiling), `negotiation_evaluate`
+  (mandate violations[], recommendation accept/counter≤15%/reject,
+  appends round, emits `negotiation.round`).
+- Persistence: `CommercialStore` wraps `Arc<Memory>`; `default_tools`
+  signature grew a trailing `memory: Arc<Memory>` param — all call sites
+  updated (main.rs cmd_run, workflow.rs tools_for + 2 tests,
+  sourcing_e2e.rs, directory_tools.rs). Tools still pass the manifest
+  `tools` allowlist + `events_emitted`; no new permission scopes (local
+  records, same convention as directory tools).
+- Domain reuse: money helpers only (`normalize_currency`, `order_totals`);
+  full `NegotiationSession`/`NegotiationMandate` state machines NOT
+  force-fit — module docstring records the gap. Money is integer minor
+  units; floats rejected; major-unit conveniences (`budget_total`,
+  `max_total`, proposal `total`) accept ints/decimal strings via currency
+  exponent. Added `rawmate-domain` + `rawmate-memory` deps and `chrono` to
+  rawmate-tools; added missing `rawmate-domain` workspace dep alias.
+- `agents/examples/buyer-sourcing`: manifest gained the six tools +
+  `rfq.created`/`quote.received`/`quote.compared`/`negotiation.opened`/
+  `negotiation.round` events; prompt now drives rfq_create → quote_submit
+  → quote_compare → negotiation_evaluate → rfq.awarded with no-fabrication
+  rules. supplier-prospecting untouched (buyer-side flow).
+- Docs: AUTHORING_AGENTS.md + MANIFEST_SPEC.md tool lists/sections,
+  AGENTS.md layout + known-gaps note, ROADMAP.md phase 8.
+- Tests: 8 new unit tests in commercial.rs (duplicate rejection, currency
+  mixing, total math, compare ranking/budget flag, accept/counter/reject,
+  missing session, KV round-trip). Gates: fmt clean, clippy -D warnings
+  clean, workspace tests all pass, workspace build clean. No live-provider
+  e2e — tools are offline KV only.
+
+## 2026-12-30 (late) — quote/negotiation tools, treg dashboard, mail_check, live smoke
+
+- rawmate-tools: six commercial tools (rfq_create, quote_submit, quote_list,
+  quote_compare, negotiation_open, negotiation_evaluate) backed by Memory KV;
+  money in integer minor units; mandate evaluation mirrors domain semantics
+  (domain state machines not force-fit — documented). buyer-sourcing agent
+  updated with the full quote/negotiation flow.
+- procurement-cursor: admin treg dashboard at /admin/treg (balance card vs
+  TREG_LOW_BALANCE_USD, usage KPIs, per-user margin table USD/INR via
+  payment_orders↔enrichment_jobs↔treg_usage, top endpoints; 4 admin-gated API
+  routes; 12 vitest tests). Admin-only 'Admin' nav link via client-side
+  /api/user/me fetch + low-balance banner.
+- mail_check IMAP tool (hermes agent; finished manually): [mailbox] config,
+  mailbox:read scope, read-only by default (mark_seen opt-in), buyer-sourcing
+  inbound-replies flow. One clippy fix applied post-agent.
+- LIVE SMOKE (real TREG_TOKEN + GROQ): full agent loop works — manifest →
+  approvals → tool calls → events → honest failure. Findings: (1) Groq
+  gpt-oss-120b rate-limited mid-run; use a different model for retries.
+  (2) treg account balance is ~$0.008 — company_enrich correctly failed with
+  provider 402 insufficient_balance, cost_micro 0, status failed, event
+  emitted, nothing fabricated. Direct curl proved the wire path returns real
+  data when balance allows (stripe.com enrich, 900µ$). ACTION: top up treg
+  balance before live enrichment e2e.
+
+## 2026-12-30 (latest) — usability push: rawmate ui, managed defaults, treg proxy mode
+
+- `rawmate ui` (crates/rawmate-cli/src/ui.rs): loopback-only axum SPA —
+  agent dropdown, chat, collapsible step log, Approve/Deny buttons via
+  HttpApprovalGate (fail-closed, oneshot). Endpoints: /, /api/agents,
+  /api/chat, /api/approvals, /api/approve, /api/runs/{id}. axum moved to
+  deps; tower dev-dep for oneshot tests. 9 ui tests green.
+- Managed defaults: `rawmate init` now emits a fully-commented starter
+  toml (recommended openai-compatible block + free mock path); doctor
+  prints the recommendation when no provider is configured.
+- treg proxy mode: [treg] mode = "rawmate" + api_base_url (falls back to
+  [network] api_base_url); token_env holds an rmt_ token (treg:read /
+  treg:call). Client POSTs {api}/api/v1/treg/call with Bearer auth;
+  catalog/balance map to /api/v1/treg/*. Spend ledger + caps unchanged.
+  RAWMATE_TREG_MODE / RAWMATE_TREG_API_BASE env overrides; doctor pings
+  /api/v1/treg/balance in proxy mode.
+- Server side (procurement-cursor): /api/v1/treg/{balance,catalog,call}
+  with wallet settlement (pre-check estimate, post-call debit of actual
+  X-Treg-Cost-Micro, USD wallet else INR via TREG_FX_INR_PER_USD),
+  treg_os_usage margin ledger (migration 20261220_treg_os_usage.sql —
+  NOT yet applied), 16 new tests. Caveat: installation_id unpopulated
+  until migration 20261217 is applied; /api/v1/treg/catalog/{id} not
+  implemented (client catalog_get degrades to None).
+
+## 2026-12-31 — Cloudflare D1 hybrid sync (os-sync worker)
+
+- procurement-cursor/workers/os-sync: standalone Worker + D1 `rawmate-os`
+  (8fc841c0-82ad-495b-8c69-0a6efbae6aff, APAC). POST /v1/events (dedupe on
+  idempotency_key), POST /v1/runs (upsert), PUT/GET /v1/kv, /v1/stats,
+  bearer OS_SYNC_TOKEN. Live at https://os-sync.rawmate.workers.dev.
+- rawmate-os: [os_sync] config + OsSyncClient; `rawmate sync` pushes
+  pending events → last-200 runs upsert → treg:* KV whitelist. Events
+  marked synced only when ALL configured destinations accept. Missing
+  token = warn+skip. 13 new tests.
+- VERIFIED LIVE: 441 events + 9 runs + 3 kv keys mirrored to D1;
+  pending queue drained to 0. Worker patched post-deploy to accept
+  nested entity{entity_type,id} + provenance.inferred + observed_at.
+- Stray OS_SYNC_TOKEN secret deleted from `rawmate` worker (was set on
+  wrong worker during secret put; always use --config wrangler.toml in
+  workers/os-sync).

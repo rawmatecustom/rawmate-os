@@ -39,11 +39,20 @@ default when absent.
 | `system_prompt_file` | string \| null | no | `null` | Prompt file path **relative to the manifest's directory**. When set, the runtime reads the file; it takes precedence over `system_prompt` (`load_manifest_file` in `rawmate-runtime`). |
 | `model` | object \| null | no | `null` | `{ "provider": string, "model": string? }`. `provider` names a `[providers.<name>]` block in `rawmate.toml`; `model` optionally overrides the model id and the runtime applies it when building the provider (`AgentRuntime::model_for`). When `model` is absent, `model.default_provider` from config is used. |
 | `tools` | string[] | no | `[]` | Tool-name allowlist resolved against the runtime registry. **Empty = all registered tools.** Calls to undeclared tools are rejected (`tool_not_declared`); unknown names are never exposed to the model. |
-| `permissions` | string[] | no | `[]` | API scopes the agent needs when connected to the RawMate central network. Declarative in Phase 1. |
-| `events_emitted` | string[] | no | `[]` | Event types the agent is allowed to emit. Runtime-enforced per run: `ManifestEventSink` rejects any other type; empty means unrestricted (same convention as `tools`). |
+| `permissions` | string[] | no | `[]` | Capability scopes the agent may exercise. Runtime-enforced for mapped tools (deny-by-default): `net:fetch` (`http_get`), `data:read` (`data_catalog_search`), `data:call` (`data_call`), `data:enrich` (`company_enrich`, `company_enrich_batch`), `outreach:send` (`send_email`), `mailbox:read` (`mail_check`). Other scopes (e.g. `events:write`, `directory:read`) are declarative for future network sync. |
+| `events_emitted` | string[] | no | `[]` | Event types the agent is allowed to emit. Runtime-enforced per run: `ManifestEventSink` rejects any other type; empty means unrestricted (same convention as `tools`). The allowlist also applies to events emitted *by tools* on the agent's behalf (e.g. `company_enrich` emits `company.enriched`, `send_email` emits `outreach.email_sent`) — declare those types too or the tool's event write is rejected (logged, non-fatal). Runtime lifecycle events (`agent.run.*`) bypass the allowlist. |
 | `approvals` | string[] | no | `[]` | Action names requiring human approval (e.g. `send_message`, `spend_money`). Manifest entries are informational — the runtime does not auto-gate by name; agents must call the `request_approval` tool before the consequential action. |
 | `inputs` | object | no | `{}` | `BTreeMap<String, Value>` — free-form descriptors of expected inputs (convention: `{ "<name>": { "type": ..., "description": ... } }`). Not schema-validated. |
 | `outputs` | object | no | `{}` | Same shape as `inputs`, for declared outputs. Not schema-validated. |
+
+Registered built-in tools: `echo`, `uuid`, `emit_event`, `request_approval`,
+`http_get`, `directory_search`, `company_profile`, `data_catalog_search`,
+`data_call`, `company_enrich`, `company_enrich_batch`, `send_email`,
+`mail_check`, `rfq_create`, `quote_submit`, `quote_list`, `quote_compare`,
+`negotiation_open`, `negotiation_evaluate`. The six commercial tools are
+local KV records (RFQs, quotes, negotiation sessions) — no permission scope;
+declare their event types (`rfq.created`, `quote.received`, `quote.compared`,
+`negotiation.opened`, `negotiation.round`) in `events_emitted`.
 
 ## Example
 

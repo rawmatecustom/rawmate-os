@@ -63,3 +63,81 @@ db_path = "rawmate.db"
 # production service; until then directory tools use the local snapshot above.
 # api_base_url = "https://www.rawmatecustom.com"
 # token_env = "RAWMATE_TOKEN"
+
+# Data provider (company enrichment, people/email lookups). The upstream
+# provider is white-labeled — agents and users never see its name. Token
+# values are NEVER stored here — only the env var names that hold them.
+# The legacy `[treg]` section name still parses, and `RAWMATE_TREG_*` /
+# `TREG_TOKEN`-style env vars remain accepted fallbacks.
+#
+# Two modes:
+#   mode = "direct"  (default) — calls the provider's API with your own
+#       member/agent token (token_env, default RAWMATE_DATA_TOKEN).
+#       You pay the provider directly.
+#   mode = "rawmate" — calls the RawMate server proxy
+#       {api_base_url}/api/v1/treg/* with an rmt_ install token
+#       (scopes data:read / data:call). Spend bills against your RawMate
+#       dashboard wallet/top-ups instead of a provider account; the server
+#       enforces balance and the local daily_cap_usd stays as
+#       defense-in-depth. api_base_url falls back to [network]
+#       api_base_url when unset. Env overrides: RAWMATE_DATA_MODE,
+#       RAWMATE_DATA_API_BASE.
+# [data_provider]
+# mode = "direct"
+# api_base_url = "https://www.rawmatecustom.com"   # rawmate mode only
+# token_env = "RAWMATE_DATA_TOKEN"  # direct: provider token; rawmate: rmt_ token
+# admin_token_env = "RAWMATE_DATA_ADMIN_TOKEN" # direct mode only: org-admin token
+# org_id = "org_..."                 # direct mode only: enables balance_usd()
+# base_url = "https://provider.example" # direct mode only (default: provider API)
+# daily_cap_usd = 2.0                # per-customer daily spend cap (0 disables)
+# job_ceiling_usd = 0.50             # per-enrichment-job provider spend ceiling
+# min_balance_usd = 1.0              # paid jobs refuse below this balance
+# timeout_secs = 30
+
+# Outbound email (send_email tool — approval-gated SMTP via lettre/rustls).
+# ALL fields optional; the tool registers only when host + user_env +
+# pass_env + from_addr are all set. Credentials are env var NAMES — values
+# are resolved at send time and never stored or logged.
+# [outreach.email]
+# host = "smtp.example.com"
+# port = 587                        # defaults: 587 starttls, 465 tls, 25 plain
+# user_env = "SMTP_USER"            # env var holding the SMTP username
+# pass_env = "SMTP_PASS"            # env var holding the SMTP password
+# from_addr = "agent@rawmate.local"
+# security = "starttls"             # starttls | tls | plain
+
+# Inbound mailbox (mail_check tool — IMAP poll for supplier replies).
+# ALL fields optional; the tool is always registered but returns a clear
+# "not configured" error until host + user_env + pass_env are set.
+# Credentials are env var NAMES — values resolved at call time only.
+# [mailbox]
+# imap_host = "imap.example.com"
+# imap_port = 993                     # default 993 (implicit TLS)
+# user_env = "IMAP_USER"
+# pass_env = "IMAP_PASS"
+# mailbox = "INBOX"
+# tls = "implicit_tls"                # implicit_tls | starttls
+
+# os-sync cloud mirror (optional) — pushes pending events, recent runs, and
+# whitelisted KV keys (treg:* spend ledger) to your Cloudflare Worker + D1
+# endpoint on `rawmate sync`. Local SQLite remains the source of truth; the
+# mirror is best-effort and every push is idempotent. When BOTH [network]
+# and [os_sync] are configured, `rawmate sync` sends events to os-sync FIRST,
+# then to the official network; events are only marked synced when every
+# configured destination accepts the whole batch.
+# Env overrides: RAWMATE_OS_SYNC_API_URL, RAWMATE_OS_SYNC_TOKEN_ENV,
+# RAWMATE_OS_SYNC_BATCH_SIZE.
+# [os_sync]
+# api_url = "https://os-sync.<subdomain>.workers.dev"
+# token_env = "RAWMATE_OS_SYNC_TOKEN"   # env var NAME holding the bearer token
+# batch_size = 200                     # max pending events pulled per sync
+
+# MCP server (`rawmate mcp` — stdio transport for Claude Desktop / MCP clients)
+# Approval-gated tools (data_call, company_enrich*, send_email) cannot prompt
+# a human over stdio; auto_approve decides instead:
+#   "never" (default) — deny all gated calls
+#   "paid"            — auto-approve only data.*/outreach.* spend+send actions
+#   "all"             — approve everything (trusted local hosts only)
+# Env override: RAWMATE_MCP_AUTO_APPROVE. See docs/MCP.md.
+# [mcp]
+# auto_approve = "never"

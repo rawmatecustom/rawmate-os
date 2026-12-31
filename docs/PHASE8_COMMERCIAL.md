@@ -1,11 +1,13 @@
 # PHASE8_COMMERCIAL.md — Commercial workflows: requirement → RFQ → quotation → negotiation → award
 
-**Status: design only.** Phase 8 (commercial workflows) is not implemented in this
-repository. This document specifies a target design and a mock example; it adds
-no code, schema, CLI command, event, or runtime behavior, and it does not claim
-production readiness. Any future implementation must reconcile this doc with
-the code it changes, not the reverse. The example is prompt-level: the runtime
-has no commercial store and no commercial tools.
+**Status: design + pure-domain implementation.** `commercial.rs` implements
+the commercial domain logic (41 tests: quotes, negotiation, awards, visibility,
+simulator); tenant tables, HTTP routes, email delivery, and production approvals
+are not implemented. This document remains the target design and mock example.
+It adds no schema, CLI command, event, or runtime behavior, and it does not
+claim production readiness. Any future implementation must reconcile this doc
+with the code it changes, not the reverse. The example is prompt-level: the
+runtime has no commercial store and no commercial tools.
 
 Design sources of truth: [`docs/EVENT_SPECIFICATION.md`](EVENT_SPECIFICATION.md)
 for envelopes and visibility, [`docs/DATA_MODEL.md`](DATA_MODEL.md) §2.5 for the

@@ -221,6 +221,31 @@ See [docs/DEMO_BUY.md](docs/DEMO_BUY.md) for the step table, output excerpt,
 mock-vs-real boundaries, and test coverage. The command is covered by 6
 integration tests (including the real 30,418-company snapshot when present).
 
+## MCP server (desktop agent apps)
+
+`rawmate mcp` runs a stdio MCP (Model Context Protocol) server so MCP-capable
+apps — Claude Desktop, IDE assistants, any stdio MCP client — can call the
+same tools `rawmate run` uses, without writing an agent manifest:
+
+```json
+// claude_desktop_config.json → mcpServers
+{
+  "rawmate": {
+    "command": "rawmate",
+    "args": ["--config", "C:/Users/you/.rawmate/rawmate.toml", "mcp"]
+  }
+}
+```
+
+Tools are exposed as `rawmate_<name>` (e.g. `rawmate_directory_search`).
+Approval-gated tools (paid data-provider calls, `send_email`) cannot prompt
+a human over stdio, so they are controlled by `[mcp] auto_approve` in
+`rawmate.toml`: `"never"` (default, safest), `"paid"` (auto-approve only
+data.*/outreach.* spend+send), or `"all"`. No agent runs are created per call; `emit_event`
+still queues locally and `rawmate sync` pushes. See
+[docs/MCP.md](docs/MCP.md) for the full contract, honest limits (ChatGPT
+connectors need a hosted endpoint — stdio only today), and a smoke test.
+
 ## Installation and sync
 
 Each install gets a local identity (`rawmate install`; also created
@@ -298,6 +323,7 @@ approval. See `agents/examples/hello-buyer/agent.json`.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — build/test/lint bar, crate layout, how to add providers, tools, agents
 - [SECURITY.md](SECURITY.md) — secrets handling, allowlists, approval gates, event validation, vulnerability reporting
 - [docs/AUTHORING_AGENTS.md](docs/AUTHORING_AGENTS.md) — agent-authoring guide with the hello-buyer walkthrough
+- [docs/MCP.md](docs/MCP.md) — `rawmate mcp` stdio server: transport, tool naming, `[mcp] auto_approve`, desktop config snippets
 - [docs/MANIFEST_SPEC.md](docs/MANIFEST_SPEC.md) — v0.1 manifest schema reference
 - [.env.example](.env.example) — provider API keys and `RAWMATE_TOKEN` (values live in env vars, never in config)
 - `docs/` — architecture specs (TARGET_ARCHITECTURE, EVENT_SPECIFICATION, DATA_MODEL, etc.)
