@@ -75,6 +75,29 @@ impl EventSync for FailingSync {
     }
 }
 
+/// Returns a fixed report without touching the network, so the runtime's
+/// handling of server counts can be tested deterministically.
+struct CountSync {
+    accepted: usize,
+    duplicates: usize,
+    rejected: usize,
+}
+
+#[async_trait]
+impl EventSync for CountSync {
+    fn is_online(&self) -> bool {
+        true
+    }
+
+    async fn push(&self, _events: &[EventEnvelope]) -> Result<SyncReport, SyncError> {
+        Ok(SyncReport {
+            accepted: self.accepted,
+            duplicates: self.duplicates,
+            rejected: self.rejected,
+        })
+    }
+}
+
 fn runtime(memory: Arc<Memory>) -> AgentRuntime {
     AgentRuntime::new(
         memory.clone(),
@@ -136,4 +159,80 @@ async fn sync_failure_is_an_error_and_leaves_events_queued() {
 
     assert!(result.is_err(), "sync failure must not report success");
     assert_eq!(memory.unsynced_events(10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sync_rejected_batch_leaves_every_event_queued() {
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let first = envelope(Utc::now(), Utc::now());
+    let mut second = envelope(Utc::now(), Utc::now());
+    second.event_id = uuid::Uuid::new_v4().to_string();
+    second.idempotency_key = format!("idem-{}", second.event_id);
+    second.entity.id = "second.example".into();
+    enqueue(&memory, &first);
+    enqueue(&memory, &second);
+
+    // Partial success: the server accepted one and rejected one, but the wire
+    // contract does not say which. Nothing may be marked synced — otherwise
+    // the rejected event would be silently dropped from the local queue.
+    let partial: Arc<dyn EventSync> = Arc::new(CountSync {
+        accepted: 1,
+        duplicates: 0,
+        rejected: 1,
+    });
+    let result = runtime(memory.clone())
+        .sync_events(&partial, Some("install-1"))
+        .await;
+
+    assert!(result.is_err(), "a rejected event must fail the sync");
+    assert_eq!(
+        memory.unsynced_events(10).unwrap().len(),
+        2,
+        "both envelopes stay queued for an idempotent retry"
+    );
+}
+
+#[tokio::test]
+async fn sync_inconsistent_counts_leave_events_queued() {
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let e = envelope(Utc::now(), Utc::now());
+    enqueue(&memory, &e);
+
+    // Server claimed to accept 5 when only 1 was sent: do not trust the
+    // counts to mark the queue clean.
+    let dishonest: Arc<dyn EventSync> = Arc::new(CountSync {
+        accepted: 5,
+        duplicates: 0,
+        rejected: 0,
+    });
+    let result = runtime(memory.clone())
+        .sync_events(&dishonest, Some("install-1"))
+        .await;
+
+    assert!(
+        result.is_err(),
+        "inconsistent sync counts must not report success"
+    );
+    assert_eq!(memory.unsynced_events(10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sync_duplicates_count_as_delivered() {
+    let memory = Arc::new(Memory::in_memory().unwrap());
+    let e = envelope(Utc::now(), Utc::now());
+    enqueue(&memory, &e);
+
+    // Re-sending an already-accepted batch yields duplicates, not an error.
+    let duplicates: Arc<dyn EventSync> = Arc::new(CountSync {
+        accepted: 0,
+        duplicates: 1,
+        rejected: 0,
+    });
+    let n = runtime(memory.clone())
+        .sync_events(&duplicates, Some("install-1"))
+        .await
+        .unwrap();
+
+    assert_eq!(n, 1);
+    assert!(memory.unsynced_events(10).unwrap().is_empty());
 }

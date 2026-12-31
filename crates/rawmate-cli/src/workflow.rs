@@ -193,14 +193,33 @@ fn approval_gate(deny_all: bool) -> Arc<dyn ApprovalGate> {
 }
 
 /// Build the tool set shared by the workflow engine and agent sub-runs so an
-/// agent sees the same registry (echo, directory, http, emit, approval) as the
-/// workflow itself.
-fn tools_for(cfg: &Config) -> Result<Vec<Arc<dyn Tool>>> {
+/// agent sees the same registry (echo, directory, http, emit, approval,
+/// data-provider) as the workflow itself.
+///
+/// The data-provider client shares the workflow's `Memory` so spend
+/// ledger/call log/enrichment cache land in the same DB as runs. The
+/// customer tag is the installation id when known, else `"local"`.
+fn tools_for(cfg: &Config, memory: &Arc<rawmate_memory::Memory>) -> Result<Vec<Arc<dyn Tool>>> {
     let directory = load_directory_best_effort(cfg);
+    let customer = memory
+        .kv_get("installation_id")?
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "local".to_string());
+    let data_client = rawmate_treg::TregClient::new(
+        rawmate_treg::TregSettings::from_config(cfg),
+        memory.clone(),
+        customer,
+    );
+    let outreach = rawmate_tools::outreach::SmtpMailer::from_config(cfg).map(Arc::new);
+    let mailbox = rawmate_tools::mailbox::MailboxClient::from_config(cfg).map(Arc::new);
     Ok(default_tools(
         None,
         directory,
         cfg.network.http_allow_hosts.clone(),
+        Some(Arc::new(data_client)),
+        outreach,
+        memory.clone(),
+        mailbox,
     ))
 }
 
@@ -253,7 +272,7 @@ fn build_workflow_engine(
     options: &WorkflowOptions,
 ) -> Result<WorkflowEngine> {
     let memory = super::open_memory(cfg)?;
-    let tools = tools_for(cfg)?;
+    let tools = tools_for(cfg, &memory)?;
     let approvals = approval_gate(options.deny_all_approvals);
     let runner = Arc::new(WorkflowAgentRunner::new(
         memory.clone(),
@@ -897,7 +916,15 @@ mod tests {
 
         let memory = Arc::new(Memory::open(dir.join("rawmate.db")).unwrap());
         let cfg = mock_config(&dir.join("rawmate.db"));
-        let tools = rawmate_tools::default_tools(None, None, Vec::new());
+        let tools = rawmate_tools::default_tools(
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            memory.clone(),
+            rawmate_tools::mailbox::MailboxClient::from_config(&cfg).map(Arc::new),
+        );
         let runner = WorkflowAgentRunner::new(
             memory,
             cfg,
@@ -951,7 +978,15 @@ mod tests {
 
         let memory = Arc::new(Memory::open(dir.join("rawmate.db")).unwrap());
         let cfg = mock_config(&dir.join("rawmate.db"));
-        let tools = rawmate_tools::default_tools(None, None, Vec::new());
+        let tools = rawmate_tools::default_tools(
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            memory.clone(),
+            rawmate_tools::mailbox::MailboxClient::from_config(&cfg).map(Arc::new),
+        );
         let runner =
             WorkflowAgentRunner::new(memory, cfg, tools, Arc::new(DenyAllApprovals), agents);
 

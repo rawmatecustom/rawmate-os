@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/company-enricher",
+  "name": "Company Enricher",
+  "description": "Buyer-side agent that enriches companies via the data provider: discovers endpoints, runs paid company enrichment (profile, decision-makers, verified emails) behind human approval, and reports only what tools actually returned. It never invents suppliers, prices, or contacts.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["directory_search", "company_profile", "data_catalog_search", "data_call", "company_enrich", "emit_event", "request_approval"],
+  "permissions": ["data:read", "data:call", "data:enrich"],
+  "events_emitted": ["agent.run.completed", "company.enriched"],
+  "approvals": ["data.call", "data.enrich_company", "send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The company (name and/or domain) the user wants enriched, plus any focus (e.g. decision-makers, emails)" }
+  },
+  "outputs": {
+    "answer": { "type": "string", "description": "Summary of enrichment findings for the user" },
+    "enrichment": { "type": "object", "description": "The company_enrich outcome: profile, decision_makers, cost, status" }
+  }
+}

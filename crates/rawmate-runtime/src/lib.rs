@@ -355,10 +355,25 @@ impl Default for CancellationToken {
 /// require no scope; `events_emitted` already gates what agents may emit.
 /// Custom tools are trusted local code and declare no runtime-enforced
 /// permission — review them before registering.
+///
+/// Data-provider tools are paid/provider-facing, so each maps to its own
+/// scope: `data_catalog_search` → `data:read`, `data_call` → `data:call`,
+/// `company_enrich`/`company_enrich_batch` → `data:enrich`, and the outbound
+/// `send_email` tool → `outreach:send`. The tools additionally gate side
+/// effects through the approval channel — permissions declare capability,
+/// approvals gate each spend/send.
 pub fn required_permissions(tool_name: &str) -> &'static [&'static str] {
     match tool_name {
         // Network egress to arbitrary (allowlisted) hosts.
         "http_get" => &["net:fetch"],
+        // Data-provider tools (paid calls; approval-gated at runtime).
+        "data_catalog_search" => &["data:read"],
+        "data_call" => &["data:call"],
+        "company_enrich" | "company_enrich_batch" => &["data:enrich"],
+        // Outbound email via the configured SMTP relay.
+        "send_email" => &["outreach:send"],
+        // Inbound mailbox polling (read-only unless mark_seen is requested).
+        "mail_check" => &["mailbox:read"],
         _ => &[],
     }
 }
@@ -855,36 +870,39 @@ impl AgentRuntime {
         }
         // Reconstruct envelopes from stored rows for the wire format.
         // Missing optional fields would silently drop events, so collect and
-        // propagate instead of filtering.
+        // propagate instead of filtering. `StoredEvent::to_envelope` is the
+        // shared reconstruction used by every sync destination.
         let envelopes: Vec<EventEnvelope> = pending
             .iter()
-            .map(|e| {
-                serde_json::from_value::<EventEnvelope>(serde_json::json!({
-                "schema_version": rawmate_agent_protocol::EVENT_SCHEMA_VERSION,
-                "event_id": e.event_id,
-                "idempotency_key": e.idempotency_key,
-                "agent_id": e.agent_id,
-                "agent_version": e.agent_version,
-                "event_type": e.event_type,
-                "entity": {"type": e.entity_type, "id": e.entity_id},
-                                    "occurred_at": e.occurred_at.to_rfc3339(),
-                                    "observed_at": e.observed_at.to_rfc3339(),
-                                    "payload": e.payload,
-                                    "provenance": e.provenance,
-                                    "visibility": e.visibility,
-                                    "license_scope": e.license_scope,
-                                    "sharing_policy": e.sharing_policy,
-                                    "consent_reference": e.consent_reference,
-                                    "installation_id": installation_id,
-                                }))
-                .map_err(|err| anyhow::anyhow!("reconstruct event {}: {err}", e.event_id))
-            })
+            .map(|e| e.to_envelope(installation_id))
             .collect::<Result<Vec<_>>>()?;
         match sync.push(&envelopes).await {
             Ok(report) => {
+                // The server rejected at least one envelope and the wire
+                // contract does not say which. Leave the whole batch queued:
+                // re-sending is idempotent (the server dedupes on
+                // installation_id + idempotency_key), while marking the batch
+                // synced would silently drop the rejected events.
+                if report.rejected > 0 {
+                    return Err(anyhow::anyhow!(
+                        "event sync rejected {} of {} events; all events remain queued",
+                        report.rejected,
+                        pending.len()
+                    ));
+                }
+                if report.accepted.saturating_add(report.duplicates) != pending.len() {
+                    // Counts that do not add up mean the server did not
+                    // account for every envelope. Do not claim success.
+                    return Err(anyhow::anyhow!(
+                        "event sync returned inconsistent counts (accepted={}, duplicates={}, queued={})",
+                        report.accepted,
+                        report.duplicates,
+                        pending.len()
+                    ));
+                }
                 let ids: Vec<String> = pending.iter().map(|e| e.event_id.clone()).collect();
                 self.memory.mark_events_synced(&ids)?;
-                Ok(report.accepted + report.duplicates)
+                Ok(report.accepted.saturating_add(report.duplicates))
             }
             Err(e) => {
                 warn!(error = %e, "event sync failed; events remain queued");

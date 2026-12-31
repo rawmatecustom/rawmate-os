@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const MANIFEST_SCHEMA_VERSION: &str = "0.1.0";
@@ -69,6 +70,8 @@ pub enum ManifestError {
     UnsupportedVersion(String),
     #[error("invalid side '{0}' (expected buyer|supplier|shared)")]
     BadSide(String),
+    #[error("invalid JSON for manifest hashing: {0}")]
+    InvalidJson(String),
 }
 
 impl AgentManifest {
@@ -99,6 +102,85 @@ impl AgentManifest {
         }
         Ok(())
     }
+}
+
+// ---------- Manifest registry hash (Phase 11) ----------
+//
+// The production registry stores a SHA-256 of the manifest's canonical JSON so
+// a listing can be verified without trusting the publisher. These helpers mirror
+// `canonicalizeJson`/`computeManifestSha256` in
+// `procurement-cursor/lib/registry/protocol.ts` so Rust and the registry agree
+// on the digest for the same manifest.
+
+/// Deterministic JSON: object keys sorted at every level, arrays preserved in
+/// order, no insignificant whitespace.
+///
+/// Number formatting follows JavaScript's `JSON.stringify`: integral floats
+/// serialize without a decimal point (`1.0` -> `1`), and non-integral doubles
+/// use the shortest round-trip representation.
+pub fn canonicalize_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(flag) => flag.to_string(),
+        serde_json::Value::String(text) => json_string(text),
+        serde_json::Value::Number(number) => canonical_number(number),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonicalize_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let entries: Vec<String> = keys
+                .iter()
+                .map(|key| {
+                    let value = map.get(*key).expect("key came from the same map");
+                    format!("{}:{}", json_string(key), canonicalize_json(value))
+                })
+                .collect();
+            format!("{{{}}}", entries.join(","))
+        }
+    }
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).expect("strings are always JSON serializable")
+}
+
+fn canonical_number(number: &serde_json::Number) -> String {
+    if let Some(value) = number.as_i64() {
+        return value.to_string();
+    }
+    if let Some(value) = number.as_u64() {
+        return value.to_string();
+    }
+    let value = number
+        .as_f64()
+        .expect("serde_json numbers are always finite");
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e21 {
+        // Match JS: 1.0 serializes as "1", not "1.0".
+        return format!("{}", value as i64);
+    }
+    // ryu produces the shortest round-trip representation, same as JS for
+    // non-integral doubles. Exponent formatting differs only for magnitudes
+    // outside the realistic manifest range (abs >= 1e21 or < 1e-6).
+    value.to_string()
+}
+
+fn sha256_hex_canonical(value: &serde_json::Value) -> String {
+    let canonical = canonicalize_json(value);
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// SHA-256 (lowercase hex) of a manifest's canonical JSON.
+///
+/// Hash the raw JSON text for registry listings and verification: it includes
+/// any fields the typed manifest does not model, so the hash cannot silently
+/// drop publisher data. Key order and whitespace do not affect the result.
+pub fn compute_manifest_sha256_json(json: &str) -> Result<String, ManifestError> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| ManifestError::InvalidJson(err.to_string()))?;
+    Ok(sha256_hex_canonical(&value))
 }
 
 // ---------- Event envelope (spec Part 9) ----------
@@ -369,5 +451,114 @@ mod tests {
         ));
         e.consent_reference = Some("consent-1".into());
         assert!(e.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod manifest_hash_tests {
+    use super::*;
+
+    // Fixture: agents/registry/example/agent.json, hashed with the production
+    // registry's computeManifestSha256
+    // (procurement-cursor/lib/registry/protocol.ts). The digest is canonical
+    // JSON, so whitespace/key order in this literal does not matter.
+    const EXAMPLE_MANIFEST: &str = r#"{
+  "schema_version": "0.1.0",
+  "id": "rawmate/example-registry",
+  "name": "Example Registry Agent",
+  "description": "Minimal third-party agent shown in the local registry layout.",
+  "version": "0.1.0",
+  "side": "shared",
+  "system_prompt_file": "system_prompt.md",
+  "tools": ["echo"],
+  "events_emitted": ["company.discovered"],
+  "approvals": ["send_message"]
+}"#;
+
+    const EXAMPLE_HASH: &str = "4853d968f854809626dc71967e0c8bf6a440245397ca2fcd8b3659eb3bd9dd2d";
+
+    fn hash(json: &str) -> String {
+        compute_manifest_sha256_json(json).expect("manifest JSON should hash")
+    }
+
+    #[test]
+    fn manifest_hash_matches_production_registry_fixture() {
+        let digest = hash(EXAMPLE_MANIFEST);
+        assert_eq!(digest, EXAMPLE_HASH);
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "expected lowercase hex, got {digest}"
+        );
+    }
+
+    #[test]
+    fn manifest_hash_ignores_key_order_and_whitespace() {
+        let value: serde_json::Value =
+            serde_json::from_str(EXAMPLE_MANIFEST).expect("fixture is JSON");
+
+        // serde_json's default map is a BTreeMap, so re-serialization sorts keys
+        // and drops whitespace: physically different bytes, same object.
+        let reordered = serde_json::to_string(&value).expect("serialize");
+        assert_ne!(reordered, EXAMPLE_MANIFEST.trim());
+        assert_eq!(hash(&reordered), hash(EXAMPLE_MANIFEST));
+
+        let pretty = format!(
+            "  {}\n",
+            serde_json::to_string_pretty(&value).expect("pretty")
+        );
+        assert_ne!(pretty, EXAMPLE_MANIFEST);
+        assert_eq!(hash(&pretty), hash(EXAMPLE_MANIFEST));
+    }
+
+    #[test]
+    fn manifest_hash_changes_with_content() {
+        let renamed =
+            EXAMPLE_MANIFEST.replace("Example Registry Agent", "Example Registry Agent v2");
+        assert_ne!(hash(&renamed), hash(EXAMPLE_MANIFEST));
+
+        let removed_tool = EXAMPLE_MANIFEST.replace("\"tools\": [\"echo\"]", "\"tools\": []");
+        assert_ne!(hash(&removed_tool), hash(EXAMPLE_MANIFEST));
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_normalizes_numbers() {
+        let value = serde_json::json!({
+            "b": 1.0,
+            "a": {"z": [true, null, 2], "a": 1.5},
+            "m": "x"
+        });
+        assert_eq!(
+            canonicalize_json(&value),
+            r#"{"a":{"a":1.5,"z":[true,null,2]},"b":1,"m":"x"}"#
+        );
+    }
+
+    #[test]
+    fn json_hash_preserves_unknown_fields() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(EXAMPLE_MANIFEST).expect("fixture is JSON");
+        value["unknown_future_field"] = serde_json::json!(42);
+        let json = serde_json::to_string(&value).expect("serialize");
+
+        assert_ne!(
+            hash(&json),
+            hash(EXAMPLE_MANIFEST),
+            "unknown publisher data must change the hash"
+        );
+        // Registry listings must hash the JSON text: the typed manifest has no
+        // field for this, so a typed hash could not cover publisher data.
+        let manifest = AgentManifest::parse(EXAMPLE_MANIFEST).expect("parse fixture");
+        assert_eq!(manifest.id, "rawmate/example-registry");
+    }
+
+    #[test]
+    fn invalid_json_is_a_manifest_error() {
+        assert!(matches!(
+            compute_manifest_sha256_json("{not json"),
+            Err(ManifestError::InvalidJson(_))
+        ));
     }
 }

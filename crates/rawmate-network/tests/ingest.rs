@@ -91,6 +91,176 @@ async fn post_events(
         .unwrap()
 }
 
+async fn revoke_installation(
+    client: &reqwest::Client,
+    base: &str,
+    body: &Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{base}/api/v1/installations/revoke"))
+        .bearer_auth("admin-test")
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn revoke_installation_revokes_all_tokens_and_keeps_installation() {
+    let (base, _server) = start().await;
+    let client = reqwest::Client::new();
+    let installation = "install-revoke-1";
+    let token_a = issue(&client, &base, installation, &["events:write"]).await;
+    let token_b = issue(&client, &base, installation, &["directory:read"]).await;
+
+    let res = revoke_installation(&client, &base, &json!({"installation_id": installation})).await;
+    assert_eq!(
+        res.status(),
+        200,
+        "revoke failed: {}",
+        res.text().await.unwrap()
+    );
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["tokens_revoked"], 2);
+    assert_eq!(body["installation_revoked"], false);
+
+    // Both old tokens are dead immediately, including scoped ones.
+    for token in [token_a, token_b] {
+        let res = client
+            .get(format!("{base}/api/v1/me"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "revoked token still authenticates");
+    }
+
+    // The installation survives and can mint a fresh token.
+    let token_c = issue(&client, &base, installation, &["events:write"]).await;
+    let me = client
+        .get(format!("{base}/api/v1/me"))
+        .bearer_auth(&token_c)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 200);
+
+    let list = client
+        .get(format!("{base}/api/v1/installations"))
+        .bearer_auth("admin-test")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let inst = list["installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["installation_id"] == installation)
+        .expect("installation missing after revoke");
+    let scopes: Vec<&str> = inst["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["scopes"].as_array().unwrap())
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec!["events:write"],
+        "stale scopes leaked after revoke"
+    );
+}
+
+#[tokio::test]
+async fn revoke_installation_delete_removes_installation_and_tokens() {
+    let (base, _server) = start().await;
+    let client = reqwest::Client::new();
+    let installation = "install-revoke-delete";
+    let token = issue(&client, &base, installation, &["events:write"]).await;
+
+    let res = revoke_installation(
+        &client,
+        &base,
+        &json!({"installation_id": installation, "delete_installation": true}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["tokens_revoked"], 1);
+    assert_eq!(body["installation_revoked"], true);
+
+    let res = client
+        .get(format!("{base}/api/v1/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    let list = client
+        .get(format!("{base}/api/v1/installations"))
+        .bearer_auth("admin-test")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        list["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["installation_id"] != installation),
+        "deleted installation still listed"
+    );
+}
+
+#[tokio::test]
+async fn revoke_installation_validates_admin_and_body() {
+    let (base, _server) = start().await;
+    let client = reqwest::Client::new();
+    let installation = "install-revoke-3";
+    let _token = issue(&client, &base, installation, &["events:write"]).await;
+
+    // Non-admin callers cannot revoke, even with a valid body.
+    let res = client
+        .post(format!("{base}/api/v1/installations/revoke"))
+        .json(&json!({"installation_id": installation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // Unknown installation is a 404, not a silent success.
+    let res = revoke_installation(&client, &base, &json!({"installation_id": "nope"})).await;
+    assert_eq!(res.status(), 404);
+
+    // Missing id and a no-op body are 400s.
+    let res = revoke_installation(&client, &base, &json!({})).await;
+    assert_eq!(res.status(), 400);
+    let res = revoke_installation(
+        &client,
+        &base,
+        &json!({"installation_id": installation, "revoke_tokens": false, "delete_installation": false}),
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+
+    // The failed validations above must not have revoked anything.
+    let res = client
+        .get(format!("{base}/api/v1/me"))
+        .bearer_auth(&_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
 #[tokio::test]
 async fn accepts_valid_event_and_dedupes() {
     let (base, _server) = start().await;

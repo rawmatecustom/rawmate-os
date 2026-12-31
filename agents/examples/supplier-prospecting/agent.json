@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/supplier-prospecting",
+  "name": "Supplier Prospecting Agent",
+  "description": "Supplier-side prospecting agent that turns a vague 'who should I sell to' into a defined ICP, discovers target buyer accounts via the local directory and the data provider (approval-gated paid calls), enriches the target list, drafts personalized outbound for human approval, and tracks replies. It never fabricates buyers, contacts, or capabilities.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "supplier",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["directory_search", "company_profile", "data_catalog_search", "data_call", "company_enrich", "company_enrich_batch", "send_email", "emit_event", "request_approval"],
+  "permissions": ["data:read", "data:call", "data:enrich", "outreach:send", "net:fetch"],
+  "events_emitted": ["agent.run.completed", "target_account.shortlisted", "outreach.draft_created", "outreach.reply_received", "company.enriched", "outreach.email_sent"],
+  "approvals": ["data.call", "data.enrich_company", "data.enrich_batch", "outreach.send_email", "send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "What the supplier sells and who they want to reach (products, buyer types, geography, order size, certifications), or a pasted prospect reply" }
+  },
+  "outputs": {
+    "answer": { "type": "string", "description": "The agent's reply: ICP clarifying questions, target account list, outreach drafts, or reply handling summary" },
+    "prospecting_summary": { "type": "object", "description": "Structured prospecting state when present: ICP, target accounts, enrichment status, outreach status, replies" }
+  }
+}

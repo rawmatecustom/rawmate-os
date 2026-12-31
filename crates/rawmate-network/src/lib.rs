@@ -16,6 +16,7 @@
 //! | POST | `/api/v1/installations/{id}/tokens` | admin bearer | issue scoped `rmt_` token |
 //! | GET | `/api/v1/installations` | admin bearer | list installations + token metadata |
 //! | POST | `/api/v1/tokens/revoke` | admin bearer | revoke a token by plaintext value |
+//! | POST | `/api/v1/installations/revoke` | admin bearer | revoke every token for an installation (and optionally delete it) |
 //! | GET | `/api/v1/me` | `rmt_` token | token scopes + installation identity |
 //! | POST | `/api/v1/installations/heartbeat` | `rmt_` token | heartbeat stub (202) |
 //! | POST | `/api/v1/events` | `rmt_` token, `events:write` | ingest event batch |
@@ -26,6 +27,9 @@
 //!   [`Store`] trait ([`MemoryStore`] default, [`SqliteStore`] optional via
 //!   `RAWMATE_SERVER_DB` or [`state_with_store`]). Installations, tokens, and
 //!   rate-limit buckets remain in-memory — restart loses them; re-issue tokens.
+//! - **Installation revocation**: `POST /api/v1/installations/revoke` (admin)
+//!   kills every token for an installation and can delete the installation
+//!   itself; revoked tokens get 401 immediately.
 //! - **Batch cap**: `/api/v1/events` rejects batches over [`MAX_BATCH_SIZE`]
 //!   (100, per `docs/EVENT_SPECIFICATION.md` §6) with 413.
 //! - **Rate limiting**: per-token token bucket ([`RateLimit`]), 429 on excess.
@@ -188,6 +192,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/installations/heartbeat", post(heartbeat))
         .route("/api/v1/tokens/revoke", post(revoke_token))
+        .route("/api/v1/installations/revoke", post(revoke_installation))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -380,6 +385,118 @@ async fn revoke_token(
         )
             .into_response()
     }
+}
+
+#[derive(Deserialize)]
+struct RevokeInstallationRequest {
+    /// Installation whose tokens should be revoked.
+    installation_id: Option<String>,
+    /// Revoke every token issued for the installation (default true).
+    #[serde(default)]
+    revoke_tokens: Option<bool>,
+    /// Remove the installation itself (default false). When true, any tokens
+    /// left over are revoked as well because they can no longer authenticate.
+    #[serde(default)]
+    delete_installation: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct RevokeInstallationResponse {
+    ok: bool,
+    installation_id: String,
+    tokens_revoked: usize,
+    installation_revoked: bool,
+}
+
+/// Admin: revoke every token issued for an installation and, optionally, remove
+/// the installation. This is the reference server's installation-level
+/// counterpart to `POST /api/v1/tokens/revoke` (which revokes one token by
+/// plaintext value). Revoked tokens fail auth immediately (401), and the admin
+/// listing shows the installation with no remaining tokens.
+///
+/// Body: `{installation_id, revoke_tokens?: bool, delete_installation?: bool}`.
+/// 400 for a missing/empty id or when both actions are false; 404 for an
+/// unknown installation; 200 with the counts otherwise.
+async fn revoke_installation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeInstallationRequest>,
+) -> Response {
+    if let Err(res) = require_admin(&state, &headers) {
+        return res;
+    }
+    let installation_id = req
+        .installation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let Some(installation_id) = installation_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "installation_id is required"})),
+        )
+            .into_response();
+    };
+
+    let delete_installation = req.delete_installation.unwrap_or(false);
+    let revoke_tokens = req.revoke_tokens.unwrap_or(true) || delete_installation;
+    if !revoke_tokens && !delete_installation {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "nothing to revoke: set revoke_tokens or delete_installation"
+            })),
+        )
+            .into_response();
+    }
+
+    let exists = state
+        .installations
+        .lock()
+        .unwrap()
+        .contains_key(installation_id);
+    if !exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown installation", "revoked": false})),
+        )
+            .into_response();
+    }
+
+    let tokens_revoked = if revoke_tokens {
+        let mut tokens = state.tokens.lock().unwrap();
+        let before = tokens.len();
+        tokens.retain(|_, token| token.installation_id != installation_id);
+        before - tokens.len()
+    } else {
+        0
+    };
+
+    let installation_revoked = if delete_installation {
+        state
+            .installations
+            .lock()
+            .unwrap()
+            .remove(installation_id)
+            .is_some()
+    } else {
+        false
+    };
+
+    tracing::info!(
+        installation_id = %installation_id,
+        tokens_revoked,
+        installation_revoked,
+        "installation revoked"
+    );
+
+    Json(RevokeInstallationResponse {
+        ok: true,
+        installation_id: installation_id.to_string(),
+        tokens_revoked,
+        installation_revoked,
+    })
+    .into_response()
 }
 
 #[derive(Serialize)]

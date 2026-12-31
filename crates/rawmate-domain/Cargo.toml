@@ -1,0 +1,14 @@
+[package]
+name = "rawmate-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure domain logic for RawMate OS enrichment, commercial, order/fulfilment, and intelligence phases"
+
+[dependencies]
+rawmate-config.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

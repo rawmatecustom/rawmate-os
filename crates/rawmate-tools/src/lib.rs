@@ -2,6 +2,11 @@
 //! `company_profile` read a local snapshot, while the network tools (enrichment)
 //! arrive in later phases behind the same trait.
 
+pub mod commercial;
+pub mod mailbox;
+pub mod outreach;
+pub mod treg;
+
 use async_trait::async_trait;
 use rawmate_agent_protocol::{
     EventEnvelope, LicenseScope, Provenance, ProvenanceMethod, Visibility,
@@ -12,7 +17,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
-fn obj_schema(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn obj_schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
@@ -21,7 +26,7 @@ fn obj_schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-fn arg_str(args: &Value, key: &str) -> Result<String, ToolError> {
+pub(crate) fn arg_str(args: &Value, key: &str) -> Result<String, ToolError> {
     args.get(key)
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
@@ -286,7 +291,7 @@ impl Tool for UuidTool {
 
 // ---------- directory_search / company_profile ----------
 
-fn optional_str(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+pub(crate) fn optional_str(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
@@ -474,21 +479,61 @@ pub fn default_http_hosts(http_extra_hosts: Vec<String>) -> Vec<String> {
 }
 
 /// The default tool registry.
+///
+/// `data_provider`/`outreach`/`mailbox` are `Option`s for flexibility, but
+/// callers should always pass `Some(...)` when configured — the clients are
+/// cheap to build and the tools fail loudly (`is_configured()` / in-band
+/// `not_configured` results) when credentials don't resolve. When `None` the
+/// data-provider/outreach tools are NOT registered, so an agent that declares
+/// them gets an honest `unknown_tool`/`tool_not_declared` instead of a
+/// silent stub. `mail_check` is always registered: when no mailbox is
+/// configured it returns an in-band `mailbox is not configured: set
+/// [mailbox] ...` error rather than pretending the tool is unavailable.
+/// `memory` backs the local commercial records (RFQs, quotes, negotiation
+/// sessions) — quote-intake/negotiation tools are always registered because
+/// they are pure local KV, like the directory tools.
 pub fn default_tools(
     installation_id: Option<String>,
     directory: Option<Arc<DirectoryIndex>>,
     http_extra_hosts: Vec<String>,
+    data_provider: Option<Arc<rawmate_treg::TregClient>>,
+    outreach: Option<Arc<outreach::SmtpMailer>>,
+    memory: Arc<rawmate_memory::Memory>,
+    mailbox: Option<Arc<mailbox::MailboxClient>>,
 ) -> Vec<Arc<dyn Tool>> {
     let http_hosts = default_http_hosts(http_extra_hosts);
-    vec![
+    let store = commercial::CommercialStore::new(memory, installation_id.clone());
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(EchoTool),
         Arc::new(UuidTool),
-        Arc::new(EmitEventTool::new(installation_id)),
+        Arc::new(EmitEventTool::new(installation_id.clone())),
         Arc::new(RequestApprovalTool),
         Arc::new(HttpGetTool::new(http_hosts)),
         Arc::new(DirectorySearchTool::new(directory.clone())),
         Arc::new(CompanyProfileTool { index: directory }),
-    ]
+    ];
+    tools.extend(commercial::commercial_tools(store));
+    if let Some(client) = data_provider {
+        tools.push(Arc::new(treg::TregCatalogSearchTool::new(client.clone())));
+        tools.push(Arc::new(treg::TregCallTool::new(client.clone())));
+        tools.push(Arc::new(treg::CompanyEnrichTool::new(
+            client.clone(),
+            installation_id.clone(),
+        )));
+        tools.push(Arc::new(treg::CompanyEnrichBatchTool::new(
+            client,
+            installation_id.clone(),
+        )));
+    }
+    if let Some(mailer) = outreach {
+        tools.push(Arc::new(outreach::SendEmailTool::new(
+            mailer,
+            installation_id,
+        )));
+    }
+    // Always registered; returns a clear configuration error when unset.
+    tools.push(Arc::new(mailbox::MailCheckTool::new(mailbox)));
+    tools
 }
 
 #[cfg(test)]
@@ -596,7 +641,15 @@ mod tests {
             stream.write_all(response.as_bytes()).unwrap();
         });
 
-        let tools = default_tools(None, None, vec!["127.0.0.1".into()]);
+        let tools = default_tools(
+            None,
+            None,
+            vec!["127.0.0.1".into()],
+            None,
+            None,
+            Arc::new(rawmate_memory::Memory::in_memory().unwrap()),
+            None,
+        );
         let http = tools
             .iter()
             .find(|t| t.name() == "http_get")

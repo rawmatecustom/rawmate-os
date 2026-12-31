@@ -13,7 +13,7 @@ use rawmate_agent_protocol::{
 use rawmate_agent_sdk::{ApprovalGate, EventSink};
 use rawmate_config::Config;
 use rawmate_directory::{company_json, DirectoryIndex, DownloadOptions, SearchQuery};
-use rawmate_events::{sync_from_config, EventSync};
+use rawmate_events::{sync_from_config, EventSync, OsSyncClient, SyncError, SyncReport};
 use rawmate_memory::Memory;
 use rawmate_runtime::{
     load_manifest_file, AgentRuntime, CliApprovalGate, DenyAllApprovals, MemoryEventSink,
@@ -30,6 +30,8 @@ use uuid::Uuid;
 mod agent_runner;
 mod demo;
 mod matching;
+mod mcp;
+mod ui;
 mod workflow;
 
 #[derive(Parser)]
@@ -72,6 +74,11 @@ enum Command {
     Agents {
         #[arg(long, default_value = "agents")]
         dir: PathBuf,
+    },
+    /// Print the registry SHA-256 (canonical JSON) of an agent manifest
+    ManifestHash {
+        /// Path to agent.json
+        manifest: PathBuf,
     },
     /// Run an agent: `rawmate run --agent agents/buyer-discovery/agent.json "find HVAC suppliers"`
     Run {
@@ -157,6 +164,14 @@ enum Command {
         #[arg(long, default_value_t = 8787)]
         port: u16,
     },
+    /// Local web UI for running agents in a browser (loopback only)
+    Ui {
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+    },
+    /// MCP (Model Context Protocol) server over stdio — exposes the tool
+    /// registry to MCP-capable desktop apps (Claude Desktop etc.)
+    Mcp,
     /// Issue a scoped ingest token from the reference server
     Token {
         /// Comma-separated scopes (default: events:write)
@@ -165,6 +180,11 @@ enum Command {
         /// Token lifetime in seconds (optional)
         #[arg(long)]
         expires_in_secs: Option<i64>,
+    },
+    /// Revoke an ingest token from the reference server (admin token required)
+    RevokeToken {
+        /// The plaintext token to revoke
+        token: String,
     },
     /// Queue a local event for sync
     Emit {
@@ -244,6 +264,7 @@ async fn main() -> Result<()> {
             ConfigAction::Show => cmd_config_show(&cfg, cli.config.as_deref())?,
         },
         Command::Agents { dir } => cmd_agents(&dir)?,
+        Command::ManifestHash { manifest } => cmd_manifest_hash(&manifest)?,
         Command::Run { message, history } => {
             cmd_run(&cfg, cli.agent.as_deref(), &message, history, cli.yes).await?
         }
@@ -285,10 +306,13 @@ async fn main() -> Result<()> {
         Command::Sync => cmd_sync(&cfg).await?,
         Command::Install => cmd_install(&cfg)?,
         Command::Server { port } => cmd_server(port).await?,
+        Command::Ui { port } => ui::serve(cfg.clone(), cli.agents_dir.clone(), port).await?,
+        Command::Mcp => cmd_mcp(&cfg).await?,
         Command::Token {
             scopes,
             expires_in_secs,
         } => cmd_token_issue(&cfg, &scopes, expires_in_secs).await?,
+        Command::RevokeToken { token } => cmd_token_revoke(&cfg, &token).await?,
         Command::Emit {
             event_type,
             entity_type,
@@ -357,17 +381,37 @@ fn open_memory(cfg: &Config) -> Result<Arc<Memory>> {
 }
 
 fn cmd_init() -> Result<()> {
+    // Everything is commented out on purpose: `rawmate init` must NOT
+    // auto-select a provider the user has not configured — `rawmate doctor`
+    // reports honestly until they uncomment a block AND set its key env var.
     let config = r#"# RawMate local runtime config
 # Keys are NEVER stored here — providers name the env var holding the key.
+#
+# QUICK START
+#   1. Pick ONE provider block below and uncomment it.
+#   2. Set default_provider to that block's name.
+#   3. Export the API key named by key_env, then run `rawmate doctor`.
+#
+# Recommended (paid): [providers.openai-compatible] + OPENAI_API_KEY.
+# Free/offline:      [providers.mock] — zero keys, deterministic canned
+#                    responses, works with no network at all.
 
 [model]
-default_provider = "openai-compatible"
-default_model = "gpt-4o-mini"
+# default_provider = "openai-compatible"   # uncomment with a provider below
+# default_model = "gpt-4o-mini"
 
-[providers.openai-compatible]
-kind = "openai-compatible"
-base_url = "https://api.openai.com/v1"
-key_env = "OPENAI_API_KEY"
+# Recommended hosted provider (OpenAI or any OpenAI-compatible endpoint —
+# also works for Groq/OpenRouter/etc. by changing base_url + key_env).
+# [providers.openai-compatible]
+# kind = "openai-compatible"
+# base_url = "https://api.openai.com/v1"
+# key_env = "OPENAI_API_KEY"
+# default_model = "gpt-4o-mini"
+
+# Free offline mock — no key, no network. Uncomment AND set
+# default_provider = "mock" to try the runtime with zero API keys.
+# [providers.mock]
+# kind = "mock"
 
 # [providers.groq]
 # kind = "openai-compatible"
@@ -385,15 +429,20 @@ key_env = "OPENAI_API_KEY"
 # key_env = "GEMINI_API_KEY"
 # default_model = "gemini-2.0-flash"
 
-# [providers.mock]
-# kind = "mock"
-# Offline canned responses — set default_provider = "mock" to try the
-# runtime with zero API keys.
-
 # [providers.ollama]
 # kind = "ollama"
 # base_url = "http://localhost:11434/v1"
 # (no key needed for local models)
+
+# [data_provider]
+# Paid data-provider tools (company enrichment, email find/verify).
+# mode = "direct"   # default: your own provider token via token_env
+#                   # (default RAWMATE_DATA_TOKEN; legacy TREG_TOKEN works)
+# mode = "rawmate"  # RawMate dashboard balance instead: calls
+#                   # {api_base_url}/api/v1/treg/* with an rmt_ token.
+#                   # api_base_url falls back to [network] api_base_url.
+# token_env = "RAWMATE_TOKEN"   # rmt_ token (scopes data:read/data:call)
+# daily_cap_usd = 2.0           # local defense-in-depth cap (0 disables)
 
 [runtime]
 max_tool_rounds = 6
@@ -403,6 +452,24 @@ db_path = "rawmate.db"
 [network]
 # api_base_url = "https://www.rawmatecustom.com"
 # token_env = "RAWMATE_TOKEN"
+
+# [os_sync]
+# Optional cloud mirror (Cloudflare Worker + D1): `rawmate sync` pushes
+# pending events, recent runs, and spend-ledger KV keys to your own
+# endpoint.
+# Local SQLite stays the source of truth; sync is best-effort.
+# api_url = "https://os-sync.<subdomain>.workers.dev"
+# token_env = "RAWMATE_OS_SYNC_TOKEN"
+# batch_size = 200
+
+# [mcp]
+# `rawmate mcp` — stdio MCP server for desktop agent apps (Claude Desktop).
+# There is no terminal prompt on stdio, so approval-gated tools
+# (data_call, company_enrich*, send_email) resolve via auto_approve:
+#   "never" (default) — deny all gated calls (safest)
+#   "paid"            — auto-approve only data.*/outreach.* spend+send
+#   "all"             — approve everything (trusted local hosts only)
+# auto_approve = "never"
 "#;
     std::fs::write("rawmate.toml", config)?;
     println!("Created rawmate.toml — add your provider key env vars, then run:");
@@ -418,7 +485,8 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
         cfg.model.default_provider, cfg.model.default_model
     );
     println!("  db: {}", rawmate_config::resolve_db_path(cfg).display());
-    let installation = open_memory(cfg)?
+    let doctor_memory = open_memory(cfg)?;
+    let installation = doctor_memory
         .kv_get("installation_id")?
         .and_then(|v| v.as_str().map(str::to_string));
     println!(
@@ -446,7 +514,8 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
     }
     if cfg.providers.is_empty() {
         println!(
-            "  no providers configured — run `rawmate init` or add [providers.*] to rawmate.toml"
+            "  no providers configured — recommended: uncomment [providers.openai-compatible] \
+             (set OPENAI_API_KEY) or [providers.mock] for a free offline run"
         );
         ok = false;
     }
@@ -488,6 +557,88 @@ async fn cmd_doctor(cfg: &Config) -> Result<()> {
             }
         }
         None => println!("  network: offline (no api_base_url)"),
+    }
+    // os-sync cloud mirror — best-effort, never fails doctor.
+    match cfg.os_sync.endpoint() {
+        Some((url, token_env)) => {
+            let token_set = rawmate_config::resolve_env_nonempty(&token_env).is_some();
+            if token_set {
+                println!("  os sync: configured ({url})");
+            } else {
+                println!("  os sync: configured ({url}) — token env {token_env} NOT set");
+            }
+        }
+        None => println!("  os sync: not configured"),
+    }
+    // Data provider — best-effort, never fails doctor.
+    {
+        let settings = rawmate_treg::TregSettings::from_config(cfg);
+        // resolve_token() honours the legacy TREG_TOKEN fallback too.
+        let token_set = settings.resolve_token().is_some();
+        let client =
+            rawmate_treg::TregClient::new(settings.clone(), doctor_memory.clone(), "doctor");
+        let spend = client.daily_spend_usd().await;
+        let mode = if settings.mode == rawmate_treg::TregMode::Rawmate {
+            "rawmate proxy"
+        } else {
+            "direct"
+        };
+        if settings.mode == rawmate_treg::TregMode::Rawmate {
+            // Live dashboard balance — best-effort, never fails doctor.
+            match client.rawmate_balance().await {
+                Some(b) => {
+                    let usd = b
+                        .wallet_usd_minor
+                        .map(|m| format!("${:.2}", m as f64 / 100.0))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let extra = match (b.daily_cap_usd, b.spent_today_usd) {
+                        (Some(cap), Some(spent)) => {
+                            format!(", cap ${cap:.2}, spent today ${spent:.4}")
+                        }
+                        _ => String::new(),
+                    };
+                    let spendable = match b.can_spend {
+                        Some(true) => "",
+                        Some(false) => " (cannot spend)",
+                        None => "",
+                    };
+                    println!(
+                        "  data provider: mode={mode} env {} {} (daily spend ${spend:.4}), wallet {usd}{extra}{spendable}",
+                        settings.token_env,
+                        if token_set { "set" } else { "NOT set" },
+                    );
+                }
+                None => println!(
+                    "  data provider: mode={mode} env {} {} (daily spend ${spend:.4}), balance unavailable",
+                    settings.token_env,
+                    if token_set { "set" } else { "NOT set" },
+                ),
+            }
+        } else {
+            let balance = if settings.org_id.is_some() {
+                client.balance_usd().await
+            } else {
+                None
+            };
+            println!(
+                "  data provider: mode={mode} env {} {} (daily spend ${spend:.4}){}",
+                settings.token_env,
+                if token_set { "set" } else { "NOT set" },
+                balance
+                    .map(|b| format!(", balance ${b:.2}"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    // outreach email — best-effort, never fails doctor.
+    match rawmate_tools::outreach::SmtpMailer::from_config(cfg) {
+        Some(mailer) => println!("  outreach email: configured ({})", mailer.host()),
+        None => println!("  outreach email: not configured"),
+    }
+    // Inbound mailbox — best-effort, never fails doctor.
+    match rawmate_tools::mailbox::MailboxClient::from_config(cfg) {
+        Some(client) => println!("  mailbox: configured ({})", client.endpoint()),
+        None => println!("  mailbox: not configured"),
     }
     match directory_snapshot_path(cfg) {
         None => {
@@ -720,6 +871,21 @@ fn cmd_agents(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Print the registry hash (SHA-256 of canonical JSON) for a manifest file.
+///
+/// This is the value a registry listing should store next to the manifest; see
+/// `rawmate_agent_protocol::compute_manifest_sha256_json` and
+/// `docs/PHASE11_ECOSYSTEM.md`. Key order and whitespace do not affect the
+/// result, but any change to the manifest content does.
+fn cmd_manifest_hash(manifest: &Path) -> Result<()> {
+    let json = std::fs::read_to_string(manifest)
+        .with_context(|| format!("read manifest {}", manifest.display()))?;
+    let hash = rawmate_agent_protocol::compute_manifest_sha256_json(&json)
+        .map_err(|err| anyhow::anyhow!("invalid manifest {}: {err}", manifest.display()))?;
+    println!("{hash}");
+    Ok(())
+}
+
 async fn cmd_run(
     cfg: &Config,
     agent_path: Option<&Path>,
@@ -747,10 +913,21 @@ async fn cmd_run(
 
     let directory = load_directory_index(cfg)?;
     let installation_id = ensure_installation(cfg)?;
+    let data_client = rawmate_treg::TregClient::new(
+        rawmate_treg::TregSettings::from_config(cfg),
+        memory.clone(),
+        installation_id.clone(),
+    );
+    let outreach = rawmate_tools::outreach::SmtpMailer::from_config(cfg).map(Arc::new);
+    let mailbox = rawmate_tools::mailbox::MailboxClient::from_config(cfg).map(Arc::new);
     let tools = default_tools(
         Some(installation_id),
         directory,
         cfg.network.http_allow_hosts.clone(),
+        Some(Arc::new(data_client)),
+        outreach,
+        memory.clone(),
+        mailbox,
     );
     let runtime = AgentRuntime::new(memory, cfg.clone(), tools, events, approvals);
 
@@ -774,6 +951,38 @@ async fn cmd_run(
         .await?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+/// `rawmate mcp` — stdio MCP server for desktop agent apps. Assembles the
+/// exact same tool registry as `cmd_run` (same memory DB, directory index,
+/// installation id, data-provider/outreach/mailbox clients); only the
+/// approval gate
+/// differs — `McpApprovalGate` resolves immediately per `[mcp] auto_approve`
+/// because there is no terminal to prompt. No agent runs are created per
+/// tool call; `emit_event` still only queues locally (`rawmate sync` pushes).
+async fn cmd_mcp(cfg: &Config) -> Result<()> {
+    let memory = open_memory(cfg)?;
+    let events: Arc<dyn EventSink> = Arc::new(MemoryEventSink::new(memory.clone()));
+    let directory = load_directory_index(cfg)?;
+    let installation_id = ensure_installation(cfg)?;
+    let data_client = rawmate_treg::TregClient::new(
+        rawmate_treg::TregSettings::from_config(cfg),
+        memory.clone(),
+        installation_id.clone(),
+    );
+    let outreach = rawmate_tools::outreach::SmtpMailer::from_config(cfg).map(Arc::new);
+    let mailbox = rawmate_tools::mailbox::MailboxClient::from_config(cfg).map(Arc::new);
+    let tools = default_tools(
+        Some(installation_id),
+        directory,
+        cfg.network.http_allow_hosts.clone(),
+        Some(Arc::new(data_client)),
+        outreach,
+        memory.clone(),
+        mailbox,
+    );
+    let state = mcp::McpState::new(tools, events, cfg);
+    mcp::serve_stdio(state).await
 }
 
 fn cmd_runs(cfg: &Config, limit: usize, status: Option<&str>) -> Result<()> {
@@ -938,6 +1147,19 @@ fn cmd_config_show(cfg: &Config, explicit_path: Option<&Path>) -> Result<()> {
     if let Some(u) = &cfg.network.snapshot_url {
         out.push_str(&format!("network.snapshot_url = {u:?}\n"));
     }
+    if let Some(u) = &cfg.os_sync.api_url {
+        out.push_str(&format!("os_sync.api_url = {u:?}\n"));
+    }
+    if !cfg.os_sync.token_env.trim().is_empty() {
+        out.push_str(&format!(
+            "os_sync.token_env = {:?}\n",
+            cfg.os_sync.token_env
+        ));
+    }
+    out.push_str(&format!(
+        "os_sync.batch_size = {}\n",
+        cfg.os_sync.batch_size
+    ));
     if !cfg.network.http_allow_hosts.is_empty() {
         out.push_str(&format!(
             "network.http_allow_hosts = {:?}\n",
@@ -1093,6 +1315,41 @@ async fn cmd_token_issue(
     Ok(())
 }
 
+/// Revoke one token by plaintext value through the reference server's admin
+/// endpoint. This is the local counterpart to production token revocation,
+/// which remains a live-service blocker (see docs/OFFLINE_HARDENING.md).
+async fn cmd_token_revoke(cfg: &Config, token: &str) -> Result<()> {
+    let base = cfg
+        .network
+        .api_base_url
+        .as_deref()
+        .context("set [network] api_base_url in rawmate.toml")?;
+    let admin_env = cfg
+        .network
+        .admin_token_env
+        .as_deref()
+        .unwrap_or("RAWMATE_ADMIN_TOKEN");
+    let admin = std::env::var(admin_env).with_context(|| format!("set {admin_env}"))?;
+    let url = format!("{}/api/v1/tokens/revoke", base.trim_end_matches('/'));
+    let res = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(admin)
+        .json(&json!({ "token": token }))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !res.status().is_success() {
+        let body = res.text().await.unwrap_or_default();
+        anyhow::bail!("token revocation failed: {body}");
+    }
+    let body: Value = res.json().await.context("parse revoke response")?;
+    if body["revoked"] != true {
+        anyhow::bail!("token was not revoked: {body}");
+    }
+    println!("revoked: true");
+    Ok(())
+}
+
 /// Redact secret-shaped strings from serialized event fields before they are
 /// persisted. Shared by every CLI write path so callers can't bypass redaction.
 fn redact_event_json(payload_json: &str, provenance_json: &str) -> (String, String) {
@@ -1163,18 +1420,194 @@ fn cmd_emit(
     Ok(())
 }
 
+/// KV key prefixes mirrored to the os-sync worker on `rawmate sync`.
+/// `treg:` covers the spend ledger (`treg:spend:*`), the call log
+/// (`treg:calls`), and per-customer daily-cap counters — the valuable
+/// billing/audit state. Enrichment cache entries (`enrich:cache:*`) are
+/// derived data and deliberately NOT mirrored. Extend this list to sync
+/// more namespaces; every key is upserted idempotently.
+const OS_SYNC_KV_PREFIXES: &[&str] = &["treg:"];
+
+/// How many of the most recent runs are re-pushed on every `rawmate sync`.
+/// Run upserts are idempotent, so re-sending the recent window is the
+/// simplest correct mirror strategy — no schema change or sync marker is
+/// needed, and late `finish_run` updates are picked up on the next sync.
+/// Runs that fall out of this window are not re-mirrored.
+const OS_SYNC_RUN_WINDOW: usize = 200;
+
+/// Build the os-sync client from `[os_sync]` config. Returns `None` (with a
+/// printed warning, never an error) when the section is unset or the token
+/// env var is missing/empty — a missing token must not break `rawmate sync`.
+fn os_sync_client(cfg: &Config) -> Option<OsSyncClient> {
+    let (url, token_env) = cfg.os_sync.endpoint()?;
+    match cfg.os_sync.token() {
+        Some(token) => Some(OsSyncClient::new(url, token)),
+        None => {
+            println!(
+                "os sync: configured ({url}) but token env {token_env} is not set — os sync mirror skipped"
+            );
+            None
+        }
+    }
+}
+
+/// Shape a local `RunRecord` into the worker's `/v1/runs` contract fields.
+/// `answer` carries the run's full output JSON (the contract's single
+/// result field); unknown/extra local fields are intentionally not sent.
+fn run_to_os_sync_json(r: &rawmate_memory::RunRecord) -> Value {
+    json!({
+        "id": r.id,
+        "agent_id": r.agent_id,
+        "status": r.status,
+        "answer": r.output,
+        "steps": r.steps,
+        "tokens_in": r.tokens_in,
+        "tokens_out": r.tokens_out,
+        "model": r.model,
+        "provider": r.provider,
+        "created_at": r.created_at.to_rfc3339(),
+        "finished_at": r.finished_at.map(|t| t.to_rfc3339()),
+    })
+}
+
+/// `rawmate sync` when `[os_sync]` is configured: push pending events to
+/// the os-sync worker FIRST, then to the official network if
+/// `[network]` sync is also online. Events are only marked synced when
+/// every configured destination accounts for the whole batch — a partial
+/// failure leaves everything queued for an idempotent retry. Then mirror
+/// recent runs and whitelisted KV keys. All failures warn; nothing fails
+/// the command or loses local state.
+async fn cmd_sync_os(
+    cfg: &Config,
+    memory: &Arc<Memory>,
+    installation_id: &str,
+    client: &OsSyncClient,
+    net_sync: Option<&Arc<dyn EventSync>>,
+) -> Result<()> {
+    // --- Events ---
+    // Pull up to `batch_size` pending events; the client re-chunks into
+    // worker-sized HTTP batches (cap 500) when needed.
+    let batch = cfg.os_sync.batch_size.clamp(1, 1000);
+    let pending = memory.unsynced_events(batch)?;
+    if pending.is_empty() {
+        println!("No pending events.");
+    } else {
+        let envelopes: Vec<EventEnvelope> = pending
+            .iter()
+            .map(|e| e.to_envelope(Some(installation_id)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut reports: Vec<(&str, Result<SyncReport, SyncError>)> =
+            vec![("os-sync", client.push_events(&envelopes).await)];
+        if let Some(net) = net_sync {
+            reports.push(("network", net.push(&envelopes).await));
+        }
+        let mut all_ok = true;
+        for (name, res) in &reports {
+            match res {
+                Ok(rep)
+                    if rep.rejected == 0 && rep.accepted + rep.duplicates == envelopes.len() =>
+                {
+                    println!(
+                        "  {name}: {} events accepted",
+                        rep.accepted + rep.duplicates
+                    );
+                }
+                Ok(rep) => {
+                    all_ok = false;
+                    println!(
+                        "  {name}: inconsistent report (accepted={}, duplicates={}, rejected={} of {}) — events remain queued",
+                        rep.accepted,
+                        rep.duplicates,
+                        rep.rejected,
+                        envelopes.len()
+                    );
+                }
+                Err(e) => {
+                    all_ok = false;
+                    println!("  {name}: event push failed ({e}) — events remain queued");
+                }
+            }
+        }
+        if all_ok {
+            let ids: Vec<String> = pending.iter().map(|e| e.event_id.clone()).collect();
+            memory.mark_events_synced(&ids)?;
+            println!("Synced {} events.", envelopes.len());
+        } else {
+            println!("{} events remain queued for the next sync.", pending.len());
+        }
+    }
+
+    // --- Runs (idempotent upsert of the recent window) ---
+    let runs = memory.list_runs(OS_SYNC_RUN_WINDOW)?;
+    if runs.is_empty() {
+        println!("os sync: no runs to mirror");
+    } else {
+        let payload: Vec<Value> = runs.iter().map(run_to_os_sync_json).collect();
+        match client.push_runs(&payload).await {
+            Ok(n) => println!("os sync: {n} runs mirrored"),
+            Err(e) => println!("os sync: run push failed ({e}); will retry next sync"),
+        }
+    }
+
+    // --- KV whitelist ---
+    let mut mirrored = 0usize;
+    let mut failed = 0usize;
+    for prefix in OS_SYNC_KV_PREFIXES {
+        for (key, value) in memory.kv_list_prefix(prefix)? {
+            match client.put_kv(&key, &value).await {
+                Ok(()) => mirrored += 1,
+                Err(e) => {
+                    failed += 1;
+                    println!("os sync: kv '{key}' push failed ({e})");
+                }
+            }
+        }
+    }
+    if failed == 0 {
+        println!("os sync: {mirrored} kv keys mirrored");
+    } else {
+        println!("os sync: {mirrored} kv keys mirrored, {failed} failed");
+    }
+    Ok(())
+}
+
 async fn cmd_sync(cfg: &Config) -> Result<()> {
     let memory = open_memory(cfg)?;
+    let installation_id = ensure_installation(cfg)?;
+
+    let os_client = os_sync_client(cfg);
+    let net_sync: Arc<dyn EventSync> = sync_from_config(cfg);
+    let net_online = net_sync.is_online();
+
+    if os_client.is_none() && !net_online {
+        println!(
+            "Offline mode — no api_base_url/token or [os_sync] configured. Events stay local."
+        );
+        return Ok(());
+    }
+
+    if let Some(client) = os_client {
+        // Hybrid path: os-sync is the primary mirror; the official network
+        // (when configured) receives the same pending batch afterwards.
+        cmd_sync_os(
+            cfg,
+            &memory,
+            &installation_id,
+            &client,
+            net_online.then_some(&net_sync),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Legacy path: official network only (unchanged semantics — sync
+    // failures propagate so the CLI exits non-zero and events stay queued).
     let events: Arc<dyn EventSink> = Arc::new(MemoryEventSink::new(memory.clone()));
     let approvals: Arc<dyn ApprovalGate> = Arc::new(DenyAllApprovals);
     let runtime = AgentRuntime::new(memory, cfg.clone(), vec![], events, approvals);
-    let sync: Arc<dyn EventSync> = sync_from_config(cfg);
-    if !sync.is_online() {
-        println!("Offline mode — no api_base_url/token configured. Events stay local.");
-        return Ok(());
-    }
-    let installation_id = ensure_installation(cfg)?;
-    let n = runtime.sync_events(&sync, Some(&installation_id)).await?;
+    let n = runtime
+        .sync_events(&net_sync, Some(&installation_id))
+        .await?;
     println!("Synced {n} events.");
     Ok(())
 }
@@ -1300,6 +1733,124 @@ mod tests {
         assert!(err.contains("approval denied"), "{err}");
         assert!(err.contains("directory.snapshot.overwrite"), "{err}");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_db_cfg(tag: &str) -> (std::path::PathBuf, Config) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rawmate-cli-sync-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("rawmate.db");
+        let cfg = Config {
+            runtime: rawmate_config::RuntimeConfig {
+                db_path: db.to_string_lossy().into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (dir, cfg)
+    }
+
+    #[test]
+    fn os_sync_client_is_none_when_token_env_missing() {
+        std::env::remove_var("RAWMATE_TEST_OS_SYNC_DEFINITELY_UNSET");
+        let cfg = Config {
+            os_sync: rawmate_config::OsSyncConfig {
+                api_url: Some("https://os-sync.example.workers.dev".into()),
+                token_env: "RAWMATE_TEST_OS_SYNC_DEFINITELY_UNSET".into(),
+                batch_size: 200,
+            },
+            ..Default::default()
+        };
+        assert!(os_sync_client(&cfg).is_none());
+        // Blank api_url also disables.
+        let blank = Config {
+            os_sync: rawmate_config::OsSyncConfig {
+                api_url: Some("  ".into()),
+                ..cfg.os_sync.clone()
+            },
+            ..Default::default()
+        };
+        assert!(os_sync_client(&blank).is_none());
+    }
+
+    #[test]
+    fn os_sync_client_builds_when_token_env_set() {
+        std::env::set_var("RAWMATE_TEST_OS_SYNC_TOK", "sekrit");
+        let cfg = Config {
+            os_sync: rawmate_config::OsSyncConfig {
+                api_url: Some("https://os-sync.example.workers.dev/".into()),
+                token_env: "RAWMATE_TEST_OS_SYNC_TOK".into(),
+                batch_size: 50,
+            },
+            ..Default::default()
+        };
+        assert!(os_sync_client(&cfg).is_some());
+        std::env::remove_var("RAWMATE_TEST_OS_SYNC_TOK");
+    }
+
+    #[tokio::test]
+    async fn cmd_sync_os_unreachable_worker_warns_and_keeps_events_queued() {
+        let (dir, mut cfg) = temp_db_cfg("unreachable");
+        std::env::set_var("RAWMATE_TEST_OS_SYNC_TOK2", "tok");
+        cfg.os_sync = rawmate_config::OsSyncConfig {
+            // Port 9 (discard) — nothing listens; every push fails fast.
+            api_url: Some("http://127.0.0.1:9".into()),
+            token_env: "RAWMATE_TEST_OS_SYNC_TOK2".into(),
+            batch_size: 200,
+        };
+        cmd_emit(
+            &cfg,
+            "company.discovered".into(),
+            "company".into(),
+            "sync-test.example".into(),
+            "{}".into(),
+            "private".into(),
+            "private".into(),
+        )
+        .unwrap();
+
+        // Must succeed (warn-only) and leave the event queued.
+        cmd_sync(&cfg).await.unwrap();
+        let db = dir.join("rawmate.db");
+        let memory = Memory::open(&db).unwrap();
+        assert_eq!(memory.unsynced_events(10).unwrap().len(), 1);
+
+        std::env::remove_var("RAWMATE_TEST_OS_SYNC_TOK2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cmd_sync_os_missing_token_skips_mirror_without_failing() {
+        let (dir, mut cfg) = temp_db_cfg("notoken");
+        cfg.os_sync = rawmate_config::OsSyncConfig {
+            api_url: Some("https://os-sync.example.workers.dev".into()),
+            token_env: "RAWMATE_TEST_OS_SYNC_DEFINITELY_UNSET2".into(),
+            batch_size: 200,
+        };
+        std::env::remove_var("RAWMATE_TEST_OS_SYNC_DEFINITELY_UNSET2");
+        cmd_emit(
+            &cfg,
+            "company.discovered".into(),
+            "company".into(),
+            "sync-test2.example".into(),
+            "{}".into(),
+            "private".into(),
+            "private".into(),
+        )
+        .unwrap();
+
+        // No token -> os sync skipped entirely; event stays queued; Ok.
+        cmd_sync(&cfg).await.unwrap();
+        let memory = Memory::open(dir.join("rawmate.db")).unwrap();
+        assert_eq!(memory.unsynced_events(10).unwrap().len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }

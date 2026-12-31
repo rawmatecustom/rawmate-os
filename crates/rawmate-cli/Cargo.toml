@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 reqwest.workspace = true
@@ -35,9 +36,10 @@ rawmate-runtime.workspace = true
 rawmate-network.workspace = true
 rawmate-workflow.workspace = true
 rawmate-matching.workspace = true
+rawmate-treg.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tower = { version = "0.5", features = ["util"] }

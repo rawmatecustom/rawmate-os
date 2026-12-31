@@ -113,6 +113,37 @@ pub struct StoredEvent {
     pub consent_reference: Option<String>,
 }
 
+impl StoredEvent {
+    /// Rebuild the wire-format `EventEnvelope` for sync. `installation_id`
+    /// is stamped at push time (assigned centrally, not stored per event).
+    /// Shared by every sync destination so the queued row is the single
+    /// source of truth for what gets uploaded.
+    pub fn to_envelope(
+        &self,
+        installation_id: Option<&str>,
+    ) -> anyhow::Result<rawmate_agent_protocol::EventEnvelope> {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": rawmate_agent_protocol::EVENT_SCHEMA_VERSION,
+            "event_id": self.event_id,
+            "idempotency_key": self.idempotency_key,
+            "agent_id": self.agent_id,
+            "agent_version": self.agent_version,
+            "event_type": self.event_type,
+            "entity": {"type": self.entity_type, "id": self.entity_id},
+            "occurred_at": self.occurred_at.to_rfc3339(),
+            "observed_at": self.observed_at.to_rfc3339(),
+            "payload": self.payload,
+            "provenance": self.provenance,
+            "visibility": self.visibility,
+            "license_scope": self.license_scope,
+            "sharing_policy": self.sharing_policy,
+            "consent_reference": self.consent_reference,
+            "installation_id": installation_id,
+        }))
+        .map_err(|err| anyhow::anyhow!("reconstruct event {}: {err}", self.event_id))
+    }
+}
+
 /// Point-in-time stats for the local event queue (synced vs pending).
 #[derive(Debug, Clone, Default)]
 pub struct EventQueueStats {

@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "id": "rawmate/buyer-sourcing",
+  "name": "Buyer Sourcing Agent",
+  "description": "Buyer-side sourcing agent that runs the full RFQ loop: clarifies vague requests into a minimum viable spec, discovers suppliers via the local directory and the data provider (approval-gated paid calls), shortlists candidates, enriches the shortlist in one batch, drafts personalized outreach for human approval, normalizes supplier replies into a landed-cost comparison, and supports award selection. It never fabricates suppliers, prices, contacts, or buying intent.",
+  "version": "0.1.0",
+  "developer": "RawMate",
+  "license": "Apache-2.0",
+  "side": "buyer",
+  "system_prompt_file": "system_prompt.md",
+  "model": { "provider": "openai-compatible" },
+  "tools": ["directory_search", "company_profile", "data_catalog_search", "data_call", "company_enrich", "company_enrich_batch", "send_email", "rfq_create", "quote_submit", "quote_list", "quote_compare", "negotiation_open", "negotiation_evaluate", "mail_check", "emit_event", "request_approval"],
+  "permissions": ["data:read", "data:call", "data:enrich", "outreach:send", "mailbox:read", "net:fetch"],
+  "events_emitted": ["agent.run.completed", "supplier.shortlisted", "outreach.draft_created", "rfq.created", "quote.received", "quote.compared", "negotiation.opened", "negotiation.round", "rfq.awarded", "company.enriched", "outreach.email_sent"],
+  "approvals": ["data.call", "data.enrich_company", "data.enrich_batch", "outreach.send_email", "send_message", "spend_money"],
+  "inputs": {
+    "message": { "type": "string", "description": "The buyer's sourcing request (product, quantity, delivery location, quality, budget, timeline) or a pasted supplier reply for quote normalization" }
+  },
+  "outputs": {
+    "answer": { "type": "string", "description": "The agent's reply to the buyer: clarifying questions, shortlist, drafts, quote comparison, or award summary" },
+    "sourcing_summary": { "type": "object", "description": "Structured sourcing state when present: requirements, shortlisted suppliers, enrichment status, outreach status, normalized quotes, awarded supplier" }
+  }
+}
